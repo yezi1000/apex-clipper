@@ -1,0 +1,82 @@
+# 复制本文件为 config.yaml 按需调整（不复制也能直接用默认值运行）
+
+# 默认分析模式：
+# - "api"         : 独立调用 Gemini API（支持命令行无人值守批量扫描）
+# - "antigravity" : Antigravity 零 API 费并行 Subagent 模式（不消耗单独 API 余额）
+mode: "api"
+
+gemini:
+  # 第一阶段粗扫模型：长录像快速找交火/击倒候选段（速度快、成本最低）
+  coarse_model: "gemini-3.5-flash-lite"
+  # 第二阶段精析模型：对候选团战做精准时间戳、武器/身法/连杀识别与打分
+  fine_model: "gemini-4-hydrogen"
+  # 推理深度：可选 "low" / "medium" / "high"
+  coarse_thinking_level: "low"
+  fine_thinking_level: "medium"
+  # 粗扫视频理解模式："static"（均匀抽帧最稳不漏偷背身）或 "agentic"（动态时间轴导航，超长视频更省 Token）
+  coarse_processing: "static"
+  # 推理计费层级：
+  # - "standard" : 标准实时响应（默认）
+  # - "flex"     : 官方离线半价推理（直降 50%，推荐批量扫录像时开启）
+  # - "priority" : 高优先低延迟（1.8x 价格）
+  service_tier: "standard"
+  max_output_tokens: 32768
+  api_key_env: "GEMINI_API_KEY"
+  # 上传到 Gemini Files API 的代理片段分析完后是否自动云端删除
+  delete_uploaded_files: true
+  # 单次请求最大重试次数
+  max_retries: 3
+  # 费用折算人民币汇率（仅用于本地费用统计展示）
+  usd_to_cny: 7.25
+
+antigravity:
+  # Antigravity 零 API 费并行子 Agent 工作流默认模型档位：
+  # 可选 "flash_lite" / "flash" / "inherit" / "pro"
+  coarse_model_tier: "flash_lite"
+  fine_model_tier: "flash"
+  # Antigravity 精析代理默认帧率
+  fine_fps: 4.0
+
+proxy:
+  # 第一阶段粗扫：每块时长（秒）与相邻块重叠时长（避免团战跨块被截断）
+  chunk_duration_sec: 480
+  chunk_overlap_sec: 20
+  coarse_height: 480
+  coarse_fps: 1.5
+  coarse_audio_bitrate: "48k"
+
+  # 第二阶段精析：只切候选交火片段，提高分辨率与帧率以看清伤害数字/身法/击杀帧
+  # 建议：追求极高精准用 6.0，追求性价比用 3.0（可省约一半精析费用）
+  fine_height: 720
+  fine_fps: 6.0
+  fine_audio_bitrate: "96k"
+  fine_pad_before_sec: 5.0
+  fine_pad_after_sec: 4.0
+  merge_gap_sec: 10.0
+
+  # 跳过完全无声的代理块（dB 阈值，设为 null 可关闭）
+  min_audio_rms_db: -55.0
+
+library:
+  db_path: "data/highlights.db"
+  cache_dir: "data/cache"
+  archive_dir: "output/library"
+  dashboard_path: "output/index.html"
+  # 低于该分数的高光不入库（1.0 - 10.0）
+  min_score_to_keep: 5.5
+
+export:
+  ffmpeg_output_dir: "output/montages"
+  # auto 自动探测 h264_nvenc / h264_amf / h264_qsv，不可用则回退 libx264
+  video_encoder: "auto"
+  default_fps: 60
+  crf: 18
+  # 混剪默认混音比例
+  bgm_volume: 0.45
+  game_audio_volume: 1.0
+  # 在击杀/爆点瞬间前后短暂压低 BGM，让碎甲与击倒音效更清晰
+  duck_bgm_on_peak: true
+  duck_bgm_factor: 0.45
+  duck_window_sec: 0.45
+  # 留空则自动探测 Windows 剪映默认草稿目录，未安装时输出到 output/jianying_drafts
+  jianying_draft_root: ""

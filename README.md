@@ -1,0 +1,262 @@
+# Apex Clipper
+
+> **把几十分钟的整局《Apex 英雄》完整录像，自动变成结构化高光素材库、原生剪映草稿与 BGM 卡点高燃集锦。**
+
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Gemini Interactions API](https://img.shields.io/badge/Gemini-Interactions%20API-red.svg)](https://ai.google.dev/)
+[![JianYing Draft](https://img.shields.io/badge/Export-JianYing%20%2B%20FFmpeg-orange.svg)](https://github.com/GuanYixuan/pyJianYingDraft)
+
+---
+
+## 项目背景：为什么做 Apex Clipper？
+
+每个爱剪游戏集锦的 FPS / Apex 玩家，大概率都遇到过这些痛点：
+
+1. **找素材比剪辑还累**：一局完整吃鸡录像动辄 20 分钟、6~10 GB，其中 70% 是跳伞、搜物资、跑毒和架枪，真正的高光（一梭子锁死、战斗换甲 1v3、克雷贝尔爆头、身法拉枪、决赛圈吃鸡）可能只有 1 分钟。
+2. **传统 CV / OpenCV 检测太脆弱**：依赖写死右上角 Kill Feed 坐标和模板匹配的脚本，一换分辨率、换语言或游戏 UI 更新就会大面积失效，而且完全看不懂「地平线 Q 升空克雷贝尔 280 爆头」「打大电换紫甲补金盾反杀」这种战术含金量。
+3. **直接把长视频喂给大模型容易翻车**：一是成本高、上传慢；二是长视频时间戳极易出现“分钟/秒数混淆”导致切点漂移。
+4. **纯代码直出视频不方便二次精修**：用脚本硬渲 MP4 一旦错半秒就得重渲，而玩家往往只想让 AI 帮自己干完 80% 粗剪、选片、卡点、打字幕的脏活，最后在**剪映**里花两分钟补上特效和调色。
+
+**Apex Clipper** 用一套经过实盘整局录像验证的工程架构解决了上述全部问题：
+
+* **时间码压印 + 两阶段漏斗扫描**：本地 FFmpeg 先在临时低清代理片顶部中央压印毫秒级黄字时间码（绝不修改高清原片）→ Stage 1 低帧率粗扫定位交火 → Stage 2 仅对候选团战做高帧率精析、读准伤害数字/武器/传奇/身法并输出 0.1 秒级 `peak_moment`（爆点卡点帧）。
+* **双模式自由切换（用户自选推理方式与成本）**：
+  * **模式 A（独立 Gemini API 命令行）**：支持 `quality` / `balanced` / `budget` 三档预设与官方 **Flex 半价推理**，自动记录每次调用的真实 Token 与美元/人民币花费，适合离线挂机批处理几十上百局录像。
+  * **模式 B（Antigravity 零 API 费并行 Subagent 模式）**：内置项目级 Antigravity Skill 与 Workflow 脚本，通过并行子 Agent 隔离上下文直接观看代理视频，**不消耗 1 分钱额外 API 余额**，无缝写入同一个高光库。
+* **沉淀可复用高光素材库 + 双引擎导出**：一次扫描永久入库 SQLite，自动无损分类归档短片、生成本地网页预览看板，随时一键导出**原生剪映草稿（无损引用高清原片 + 自动 BGM 踩点 + 击杀音量闪避关键帧）**或 **FFmpeg 显卡硬编 MP4（16:9 横屏 / 9:16 竖屏）**。
+
+---
+
+## 核心架构
+
+```mermaid
+flowchart TD
+    VOD["整局高清录像 (20min+, 1080p/2K 60fps)"] --> P1["Stage 1: FFmpeg 切重叠低清代理块<br/>(480p @ 1.5fps + 音频 + 顶部黄字时间码)"]
+    P1 --> M{"用户自选推理模式"}
+    M -->|"模式 A: Gemini API"| A1["Gemini Flash-Lite 粗扫<br/>(支持 standard / flex 半价 / agentic)"]
+    M -->|"模式 B: Antigravity 零 API 费"| B1["并行 Subagent 粗扫<br/>(隔离上下文，每块独立 read_file)"]
+    A1 --> MG["合并/去重候选团战区间<br/>FFmpeg 切 720p 高帧率精析代理"]
+    B1 --> MG
+    MG --> F{"Stage 2 帧级精析与打分"}
+    F -->|"模式 A"| A2["Gemini Hydrogen / Flash-Lite<br/>精准裁剪点 + peak_moment + 传奇/武器/身法"]
+    F -->|"模式 B"| B2["并行 Subagent 精析<br/>输出强约束 JSON Schema"]
+    A2 --> DB[("SQLite 高光素材库<br/>highlights.db + Token 费用账本")]
+    B2 --> DB
+    DB --> ARCH["FFmpeg -c copy 分类无损归档<br/>output/library/01_灭队与极限残局/..."]
+    DB --> DASH["本地暗黑可视化筛选看板<br/>output/index.html"]
+    DB --> BEAT["BGM 鼓点 & Drop 自动卡点引擎<br/>(peak_moment 对齐重鼓点)"]
+    BEAT --> JY["导出原生剪映草稿<br/>(pyJianYingDraft · 含音量闪避关键帧)"]
+    BEAT --> MP4["导出成品 MP4<br/>(FFmpeg NVENC/AMF/QSV · 16:9 / 9:16)"]
+```
+
+---
+
+## 两种扫描模式与预设对比（自由选择）
+
+你可以随时在 [config.example.yaml](config.example.yaml) 或命令行参数中切换模式、模型、帧率、思考深度与计费层（运行 `apex-clipper presets` 可随时查看）：
+
+| 模式 / 预设 | 适用场景 | 核心配置 | 20 分钟整局参考成本 |
+| :--- | :--- | :--- | :--- |
+| **`--preset quality`** | 单局精剪、追求最高打点精度 | 粗扫 Flash-Lite `1.5fps` + 精析 Hydrogen `6fps` `medium`思考 (`standard`) | ~\$0.53 – \$0.68 (约 ¥3.8–5.0) |
+| **`--preset balanced`** *(推荐)* | 日常批量扫库、最佳性价比 | 粗扫 Flash-Lite `1.5fps` + 精析 Hydrogen `3fps` `low`思考 (`flex` 5 折) | ~\$0.11 – \$0.18 (约 ¥0.8–1.3) |
+| **`--preset budget`** | 几十上百局海量初筛 | 全程 Flash-Lite `3fps` `low`思考 (`flex` 5 折) | ~\$0.03 – \$0.06 (约 ¥0.2–0.4) |
+| **Antigravity 零 API 模式** | 使用 Antigravity，不想额外花 API 费 | 本地 FFmpeg 切代理 + 并行隔离 Subagent 直接看视频 (`flash_lite` / `flash` 可选) | **\$0 API 费**（走 Antigravity 额度） |
+
+---
+
+## 实测效果示例
+
+在一段真实 **18.9 分钟、1080p 60fps（6.98 GB）** 的 Apex 地平线吃鸡录像上全自动扫描的结果（节选）：
+
+| 评级 / 评分 | 分类 | 识别战绩与武器 | 精准区间（爆点） | AI 自动生成的标题与战术摘要 |
+| :---: | :--- | :--- | :--- | :--- |
+| **A · 8.8** | 灭队_残局 | 3K ★灭队 · 辅助手枪 | `09:03.5 - 09:16.0` (`09:13.5`) | **小帮手三连爆头 7 秒瞬灭冠军队** — 连续三记 86 爆头 7 秒团灭冠军小队 |
+| **A · 8.6** | 灭队_残局 | 2K ★灭队/残局/换甲 · CAR / R-301 | `14:42.2 - 15:01.9` (`15:01.7`) | **队友全倒极限换甲一穿二灭队** — 冷静打大电、换紫甲、补金盾后 CAR 锁死反杀 |
+| **A · 8.2** | 连倒多杀 | 2K ★灭队 · 电能 / 辅助手枪 | `06:16.0 - 06:40.0` (`06:36.5`) | **街头破甲绕后 楼道灭队夺击杀王** — 穿楼绕后红楼梯收割灭队并登顶击杀王 |
+| **A · 8.2** | 吃鸡决赛圈 | 1K ★灭队 · 克雷贝尔 / CAR | `18:35.5 - 18:43.2` (`18:40.7`) | **克雷贝尔破甲切 CAR 吃鸡** — 决赛圈高点跃下破甲切枪拿下最终吃鸡 |
+| **B · 7.8** | 狙击_高爆 | 1K / 身法 · 克雷贝尔 | `17:32.5 - 17:43.5` (`17:41.1`) | **电梯升空克雷贝尔 280 爆头** — 140 破甲后丢 Q 升空 280 爆头一枪秒杀 |
+
+---
+
+## 快速开始
+
+### 前置依赖
+* **Python 3.10+**（已实测兼容至 Python 3.14）
+* **FFmpeg & FFprobe**（需加入系统 `PATH`；Windows 可执行 `winget install Gyan.FFmpeg` 或 `winget install yt-dlp.FFmpeg`）
+* （可选）**剪映专业版 / CapCut**（用于打开生成的原生草稿）
+
+### 1. 克隆并安装
+
+```bash
+git clone https://github.com/yezi1000/apex-clipper.git
+cd apex-clipper
+
+python -m venv .venv
+# Windows PowerShell:
+.\.venv\Scripts\Activate.ps1
+# macOS / Linux:
+# source .venv/bin/activate
+
+pip install -e .
+# 初始化 config.yaml 和 .env 模板
+apex-clipper init
+```
+
+> 可选：如需启用 `librosa` 节拍引擎，可执行 `pip install -e ".[beats]"`；不装也能直接用内置的纯 `numpy/scipy` 频谱通量卡点引擎（零编译依赖，完美兼容 Python 3.14）。
+
+---
+
+### 2A. 模式 A：使用独立 Gemini API 扫描
+
+1. 编辑 `.env` 填入你的 `GEMINI_API_KEY`（前往 [Google AI Studio](https://aistudio.google.com/apikey) 获取）。
+2. 按需选择预设或自定义推理参数开跑：
+
+```bash
+# 推荐：均衡甜点档（Flex 半价 + 3fps + 自动无损归档分类短片 + 刷新网页看板）
+apex-clipper scan "/path/to/ApexVideos" --preset balanced --archive
+
+# 追求极致精度（6fps + medium 思考）
+apex-clipper scan "/path/to/match.mp4" --preset quality --archive
+
+# 极致省钱大批量扫库（全程 Flash-Lite + Flex 半价）
+apex-clipper scan "/path/to/ApexVideos" --preset budget --archive
+
+# 完全自定义组合（如启用 Agentic 粗扫、指定帧率、思考深度与入库门槛）
+apex-clipper scan "/path/to/match.mp4" \
+  --service-tier flex \
+  --coarse-model gemini-3.5-flash-lite \
+  --fine-model gemini-4-hydrogen \
+  --fine-fps 4.0 \
+  --fine-thinking low \
+  --min-score 6.5 \
+  --archive
+```
+
+已扫描过的录像会自动记录文件指纹，重复扫描整个文件夹时自动跳过（加 `--force` 可重扫）；每次扫描都会实时打印并累计保存精确 Token 与美元/人民币花费。
+
+---
+
+### 2B. 模式 B：使用 Antigravity 零 API 费并行 Subagent 扫描
+
+本仓库内置了项目级 Skill（[.agents/skills/apex-clipper/SKILL.md](.agents/skills/apex-clipper/SKILL.md)）和动态工作流脚本（[workflows/antigravity_scan.py](workflows/antigravity_scan.py)）。
+
+1. 用 **Antigravity** 打开本项目文件夹（无需配置 `GEMINI_API_KEY`）。
+2. 直接在对话里告诉 Antigravity：
+   > “帮我用零 API 模式扫描 `D:\Videos\Apex`，粗扫用 `flash_lite`，精析用 `flash`，扫完自动归档并导出剪映草稿。”
+3. Antigravity 会自动执行 `workflows/antigravity_scan.py`：
+   * 本地 FFmpeg 切好带时间码代理块 → 并发调度多个**上下文完全隔离的 Subagent** 各自读取 1 个代理块 → 本地合并区间切精析代理 → 并发子 Agent 精析打分 → 写入同一个 `data/highlights.db` 并自动归档与出看板。
+
+* **实测规模验证**：已实测在 3 局共 60 分钟（22.63 GB）1080p 60fps Apex 录像上一次并发调度 44 个隔离 Subagent，零 API 费精准抽出 20 条高光并自动归档。
+* 如果想手动集成到其他 Agent 框架，也可直接调用三个零 API 桥接命令（`prepare-coarse` 支持传多个路径）：
+```bash
+apex-clipper prepare-coarse "/path/to/match1.mp4" "/path/to/match2.mp4"  # 1. 生成代理块与 coarse_manifest.json
+apex-clipper prepare-fine coarse_results.json                             # 2. 合并区间并生成 fine_manifest.json
+apex-clipper import-highlights fine_results.json --archive                # 3. 校验导入 SQLite 并归档出看板
+```
+
+---
+
+### 3. 检索素材库、打开看板与双模式导出
+
+无论走模式 A 还是模式 B，所有高光都会统一沉淀在 `data/highlights.db` 中，后续全流程完全通用：
+
+```bash
+# 查看库概览、分类统计与累计 API Token/费用账单
+apex-clipper stats
+
+# 多维度检索素材库
+apex-clipper list --min-score 8.0 --wipe
+apex-clipper list --weapon 克雷贝尔
+apex-clipper list --legend 地平线 --movement
+
+# 生成并用浏览器打开本地可视化筛选看板（支持直接播放预览 & 勾选复制导出命令）
+apex-clipper dashboard --open
+
+# 检测 BGM 节拍与 Drop 点
+apex-clipper detect-beats "D:/Music/phonk.mp3"
+
+# 导出 1：一键生成原生剪映草稿（无损引用高清原片 + BGM 鼓点对齐 + 击杀闪避关键帧 + 字幕）
+apex-clipper export-jy --min-score 7.5 --bgm "D:/Music/phonk.mp3" --name "Apex高燃集锦"
+
+# 按看板勾选的指定 ID 顺序导出 9:16 竖屏剪映草稿
+apex-clipper export-jy --ids 6,7,9,8 --aspect 9:16 --bgm "D:/Music/phonk.mp3"
+
+# 导出 2：FFmpeg 显卡硬编直出成品 MP4（自动检测 NVENC/AMF/QSV + 击杀闪白 + BGM 闪避混音）
+apex-clipper export-mp4 --min-score 7.5 --bgm "D:/Music/phonk.mp3" --flash
+
+# 直出 9:16 抖音/B站竖屏集锦（自动居中裁切准星区）
+apex-clipper export-mp4 --min-score 8.0 --aspect 9:16 --bgm "D:/Music/phonk.mp3" --flash
+```
+
+---
+
+## 项目目录结构
+
+```text
+apex-clipper/
+├── .agents/skills/apex-clipper/
+│   └── SKILL.md                  # Antigravity 项目级 Skill（克隆即自动发现）
+├── workflows/
+│   └── antigravity_scan.py       # Antigravity 零 API 费并行 Subagent 工作流
+├── src/apex_clipper/
+│   ├── config.py                 # 配置加载、双模式与 quality/balanced/budget 预设
+│   ├── schemas.py                # Apex 专属结构化输出 Schema 与 MM:SS.s 时间码解析
+│   ├── prompts.py                # 针对 Apex 碎甲/击倒/灭队/换甲/身法优化的双阶段提示词
+│   ├── ffmpeg_utils.py           # FFprobe、黄字时间码代理压制、硬编探测与无损切剪
+│   ├── gemini_client.py          # Gemini Interactions API + Files API + Flex 层封装
+│   ├── pricing.py                # 真实 interaction.usage 提取与 USD/CNY 费用计算
+│   ├── scanner.py                # 模式 A：两阶段扫描编排与断点缓存
+│   ├── bridge.py                 # 模式 B：零 API 本地代理清单与导入桥接层
+│   ├── database.py               # SQLite 高光素材库与 API 费用账本
+│   ├── dashboard.py              # 本地静态暗黑 HTML 可视化筛选预览看板
+│   ├── beat_sync.py              # BGM BPM/鼓点/Drop 检测与 peak_moment 自动卡点
+│   ├── export_ffmpeg.py          # 分类无损归档 + FFmpeg 16:9 / 9:16 自动混剪引擎
+│   ├── export_jianying.py        # pyJianYingDraft 原生剪映草稿导出引擎
+│   └── cli.py                    # Typer + Rich 统一命令行入口
+├── tests/                        # 自动化单元测试与真实 FFmpeg / 剪映端到端测试
+├── config.example.yaml           # 完整中文注释配置模板
+├── .env.example                  # API Key 模板
+└── pyproject.toml
+```
+
+---
+
+## 常见问题（FAQ）
+
+<details>
+<summary><b>1. 调 Gemini API 报 <code>402: Your prepayment credits are depleted</code> 怎么办？</b></summary>
+
+Google AI Studio 的 Prepay 钱包余额为 `$0` 时会拦截请求（即使你的 Google Cloud Billing 里有 Google AI Pro 每月赠送的 \$10 抵扣金）。解决方法：
+* 在 [AI Studio 项目页](https://ai.studio/projects) 往 Prepay 钱包充一笔最低预付（通常 \$5）保持余额 > 0，之后会**优先扣赠金**；
+* 或改用 **模式 B（Antigravity 零 API 费并行 Subagent 工作流）**。
+</details>
+
+<details>
+<summary><b>2. 原视频 6~10 GB 太大，会被修改或占双倍硬盘空间吗？</b></summary>
+
+* 原视频**绝不会被修改**；顶部黄字时间码仅烧录在 `data/cache/` 下的临时低清代理片中（几十 MB，扫完可随时清空 `data/cache/`）。
+* **导出剪映草稿**时直接按时间戳引用你的高清原片，几乎不占额外空间且 0 画质损失。
+* 运行 `archive` 时默认用 `FFmpeg -c copy` 仅切出十几秒高光短片，体积很小。
+</details>
+
+<details>
+<summary><b>3. 能扩展到 CS2 / 瓦罗兰特 / Apex 以外的 FPS 吗？</b></summary>
+
+可以！整套「时间码代理 → 两阶段扫描 → 入库 → 看板 → 卡点 → 剪映/FFmpeg 导出」引擎都是游戏无关的，只需按目标游戏修改 [prompts.py](src/apex_clipper/prompts.py) 中的武器与击杀特征即可。
+</details>
+
+---
+
+## Roadmap
+
+- [ ] 支持多款 FPS 游戏提示词模板切换（Valorant / CS2 / PUBG / 三角洲行动）
+- [ ] 支持剪映草稿一键预设转场/震屏特效模板
+- [ ] 本地轻量 Web UI（在网页看板里直接点击按钮触发导出）
+- [ ] 支持 OpenAI 兼容多模态接口（如 Qwen-VL / OpenRouter）
+
+---
+
+## License
+
+本项目基于 [MIT License](LICENSE) 开源。欢迎提交 Issue 与 PR！
