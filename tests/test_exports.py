@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import subprocess
+
+import pytest
 from pathlib import Path
 
 from apex_clipper.beat_sync import analyze_bgm, plan_timeline
@@ -170,3 +172,14 @@ def test_archive_ffmpeg_montage_and_jianying_draft(tmp_path: Path) -> None:
     assert len(audio_tracks[0]["segments"]) >= 1
     # Verify volume ducking keyframes were written onto BGM track
     assert len(audio_tracks[0]["segments"][0]["common_keyframes"]) >= 1
+
+    # Manual edits survive both a name collision and a failed explicit replacement.
+    content_file.write_text("manually edited", encoding="utf-8")
+    options = dict(draft_name=draft_dir.name, draft_root=jy_root)
+    with pytest.raises(FileExistsError):
+        export_jianying_draft(planned, cfg, **options)
+    with pytest.raises(Exception):
+        export_jianying_draft(planned, cfg, bgm_path=tmp_path / "missing.wav", allow_replace=True, **options)
+    assert content_file.read_text(encoding="utf-8") == "manually edited"
+    export_jianying_draft(planned, cfg, allow_replace=True, **options)
+    assert json.loads(content_file.read_text(encoding="utf-8"))["tracks"]

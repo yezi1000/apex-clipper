@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import subprocess
+import sqlite3
+
+import pytest
 from pathlib import Path
 from types import SimpleNamespace
 
 from apex_clipper.config import AppConfig
 from apex_clipper.database import HighlightDatabase
+from apex_clipper.ffmpeg_utils import cut_fine_proxy, probe_video
 from apex_clipper.gemini_client import GeminiVideoAnalyzer
 from apex_clipper.scanner import ApexMatchScanner, merge_candidate_intervals
 from apex_clipper.schemas import (
@@ -225,3 +229,55 @@ def test_two_pass_scanner_end_to_end(tmp_path: Path) -> None:
     assert rows[0].is_squad_wipe is True
     assert rows[0].score == 9.3
     assert rows[0].kills[1].time_sec == 9.8  # interval start 2.0 + 7.8
+
+
+def test_failed_rescan_retries_and_bills_invalid_responses(tmp_path, monkeypatch):
+    vod = _generate_test_video(tmp_path / "match.mp4")
+    cfg = AppConfig(base_dir=tmp_path)
+    cfg.gemini.max_retries = 2
+    db = HighlightDatabase(tmp_path / "scan.db")
+    interactions = _FakeInteractionsAPI()
+    client = SimpleNamespace(files=_FakeFilesAPI(), interactions=interactions)
+    scanner = ApexMatchScanner(cfg, db, analyzer=GeminiVideoAnalyzer(cfg, client=client))
+    scanner.scan_video(vod)
+    previous_id = db.query_highlights()[0].id
+    invalid = SimpleNamespace(output_text="invalid", usage=SimpleNamespace(total_input_tokens=42))
+    monkeypatch.setattr(interactions, "create", lambda **kw: invalid)
+    monkeypatch.setattr("apex_clipper.gemini_client.time.sleep", lambda seconds: None)
+    with pytest.raises(RuntimeError):
+        scanner.scan_video(vod, force=True)
+    assert db.query_highlights()[0].id == previous_id
+    with sqlite3.connect(db.db_path) as conn:
+        assert conn.execute("SELECT input_tokens FROM scan_usage WHERE response_status='invalid_response'").fetchall() == [(42,), (42,)]
+    client.interactions = _FakeInteractionsAPI()
+    assert scanner.scan_video(vod).saved_highlights == 1
+    assert scanner.scan_video(vod).skipped
+
+
+def test_fine_proxy_cache_uses_requested_fps(tmp_path):
+    source = _generate_test_video(tmp_path / "match.mp4", duration_sec=3)
+    options = dict(video_path=source, meta=probe_video(source), start_sec=0, end_sec=3,
+                   output_path=tmp_path / "fine.mp4", cache=True)
+    low = cut_fine_proxy(**options, target_fps=3)
+    high = cut_fine_proxy(**options, target_fps=6)
+    assert (probe_video(low).fps, probe_video(high).fps) == (3, 6)
+    assert cut_fine_proxy(**options, target_fps=3) == low
+
+
+def test_first_scan_failure_then_completed_empty_scan(tmp_path):
+    vod = _generate_test_video(tmp_path / "match.mp4", duration_sec=2)
+    cfg = AppConfig(base_dir=tmp_path)
+    cfg.gemini.max_retries = 1
+    db = HighlightDatabase(tmp_path / "scan.db")
+    responses = iter(["", '{"is_gameplay":false,"candidates":[]}'])
+    def create(**kwargs):
+        return SimpleNamespace(output_text=next(responses), usage=SimpleNamespace(total_input_tokens=10))
+
+    client = SimpleNamespace(files=_FakeFilesAPI(), interactions=SimpleNamespace(create=create))
+    scanner = ApexMatchScanner(cfg, db, analyzer=GeminiVideoAnalyzer(cfg, client=client))
+    with pytest.raises(RuntimeError):
+        scanner.scan_video(vod)
+    retried = scanner.scan_video(vod)
+    assert not retried.skipped and retried.saved_highlights == 0
+    assert scanner.scan_video(vod).skipped
+    assert db.get_stats()["usage"]["invalid_responses"] == 1

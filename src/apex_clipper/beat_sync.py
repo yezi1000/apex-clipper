@@ -205,6 +205,7 @@ def plan_timeline(
     align_drop: bool = True,
     preserve_order: bool = False,
     max_shift_sec: float = 2.0,
+    lock_bounds: bool = False,
 ) -> tuple[list[PlannedClip], float]:
     """
     Build a contiguous montage timeline and optionally snap every clip's peak_moment
@@ -269,7 +270,7 @@ def plan_timeline(
         aligned_beat: Optional[float] = None
         beat_offset_ms = 0.0
 
-        if shifted_strong or shifted_all:
+        if not lock_bounds and (shifted_strong or shifted_all):
             natural_peak = cursor + lead_in
             # Prefer a strong beat within max_shift_sec; fallback to any beat
             pool = shifted_strong if shifted_strong else shifted_all

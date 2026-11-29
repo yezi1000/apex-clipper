@@ -7,6 +7,7 @@ import json
 import math
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -244,6 +245,21 @@ def _build_proxy_timecode_filter(fontsize: int = 22) -> str:
     )
 
 
+def _proxy_key(start: float, end: float, height: int, fps: float, bitrate: str) -> str:
+    settings = json.dumps([start, end, height, fps, bitrate])
+    return hashlib.sha256(settings.encode()).hexdigest()[:20]
+
+
+def _render_proxy(cmd: list[str], destination: Path) -> None:
+    with tempfile.NamedTemporaryFile(dir=destination.parent, suffix=".mp4", delete=False) as tmp:
+        staging = Path(tmp.name)
+    try:
+        _run_cmd([*cmd, str(staging)])
+        staging.replace(destination)
+    finally:
+        staging.unlink(missing_ok=True)
+
+
 def make_coarse_chunks(
     video_path: Path,
     meta: VideoMetadata,
@@ -280,7 +296,8 @@ def make_coarse_chunks(
         seg_dur = end - start
         if seg_dur < 1.0:
             continue
-        out_path = chunk_dir / f"chunk_{idx:03d}_{int(start)}_{int(end)}.mp4"
+        key = _proxy_key(start, end, target_height, target_fps, audio_bitrate)
+        out_path = chunk_dir / f"chunk_{idx:03d}_{key}.mp4"
 
         if not out_path.exists() or out_path.stat().st_size < 1024:
             vf = f"setpts=PTS-STARTPTS,scale=-2:{target_height},fps={target_fps},{tc_filter}"
@@ -310,8 +327,7 @@ def make_coarse_chunks(
                 cmd.extend(["-c:a", "aac", "-ac", "1", "-ar", "16000", "-b:a", audio_bitrate])
             else:
                 cmd.append("-an")
-            cmd.extend(["-movflags", "+faststart", str(out_path)])
-            _run_cmd(cmd)
+            _render_proxy([*cmd, "-movflags", "+faststart"], out_path)
 
         rms_db = measure_audio_rms_db(out_path) if meta.has_audio else None
         chunks.append(
@@ -337,14 +353,19 @@ def cut_fine_proxy(
     target_height: int = 720,
     target_fps: float = 6.0,
     audio_bitrate: str = "96k",
+    *,
+    cache: bool = False,
 ) -> Path:
     """Cut a medium-high resolution, higher-FPS proxy clip with burned-in timecode for Stage 2."""
     ensure_ffmpeg_available()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     seg_dur = max(0.5, end_sec - start_sec)
 
-    if output_path.exists() and output_path.stat().st_size > 1024:
-        return output_path
+    if cache:
+        key = _proxy_key(start_sec, end_sec, target_height, target_fps, audio_bitrate)
+        output_path = output_path.with_name(f"{output_path.stem}_{key}.mp4")
+        if output_path.is_file():
+            return output_path
 
     tc_filter = _build_proxy_timecode_filter(fontsize=26)
     vf = f"setpts=PTS-STARTPTS,scale=-2:min({target_height}\\,ih),fps={target_fps},{tc_filter}"
@@ -374,8 +395,7 @@ def cut_fine_proxy(
         cmd.extend(["-c:a", "aac", "-ac", "2", "-ar", "44100", "-b:a", audio_bitrate])
     else:
         cmd.append("-an")
-    cmd.extend(["-movflags", "+faststart", str(output_path)])
-    _run_cmd(cmd)
+    _render_proxy([*cmd, "-movflags", "+faststart"], output_path)
     return output_path
 
 

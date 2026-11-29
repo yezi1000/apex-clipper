@@ -55,14 +55,14 @@ proxy:
   merge_gap_sec: 10.0
 
   # 跳过完全无声的代理块（dB 阈值，设为 null 可关闭）
-  min_audio_rms_db: -55.0
+  min_audio_rms_db: null
 
 library:
   db_path: "data/highlights.db"
   cache_dir: "data/cache"
   archive_dir: "output/library"
   dashboard_path: "output/index.html"
-  # 低于该分数的高光不入库（1.0 - 10.0）
+  # 推荐库与自动归档门槛，审片台保留已识别的普通击倒和低分候选（1.0 - 10.0）
   min_score_to_keep: 5.5
 
 export:

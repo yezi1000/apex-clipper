@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 from apex_clipper.bridge import import_fine_results, prepare_coarse_batch, prepare_fine_batch
 from apex_clipper.config import AppConfig, apply_preset
@@ -252,3 +255,31 @@ def test_antigravity_workflow_script_syntax() -> None:
     # Workflow scripts allow top-level `await` (executed inside async runner); verify via wrapping
     wrapped = "async def _wf_check():\n" + "\n".join(f"    {line}" for line in source.splitlines())
     compile(wrapped, str(wf), "exec")
+
+
+@pytest.mark.parametrize("score, expected", [(8.0, ["37"]), (6.5, [])])
+def test_workflow_exports_only_eligible_batch_ids(tmp_path, monkeypatch, score, expected):
+    workflow = Path(__file__).resolve().parents[1] / "workflows" / "antigravity_scan.py"
+    video = dict(source_video="match.mp4", video_name="match", file_hash="hash",
+                 chunks=[], intervals=[])
+    exported = []
+
+    def run(cmd, **kwargs):
+        if "--output" in cmd:
+            Path(cmd[cmd.index("--output") + 1]).write_text(
+                json.dumps(dict(videos=[video], schema={}, system_prompt="")), encoding="utf-8")
+        if "--result-json" in cmd:
+            Path(cmd[cmd.index("--result-json") + 1]).write_text(
+                json.dumps([dict(id=37, score=score, knocks=2)]), encoding="utf-8")
+        if "export-mp4" in cmd or "export-jy" in cmd:
+            exported.append(cmd[cmd.index("--ids") + 1])
+        return SimpleNamespace(returncode=0, stdout="ok")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.chdir(tmp_path)
+    env = dict(args=dict(input_path="match.mp4", export_jy=True, export_mp4=True),
+               phase=lambda message: None, log=lambda message: None)
+    source = workflow.read_text(encoding="utf-8")
+    exec("async def run_workflow():\n" + "\n".join("    " + line for line in source.splitlines()), env)
+    asyncio.run(env["run_workflow"]())
+    assert exported == expected * 2

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 from apex_clipper.dashboard import generate_dashboard
@@ -104,3 +105,38 @@ def test_database_crud_dedupe_and_filters(tmp_path: Path) -> None:
     html = dash.read_text(encoding="utf-8")
     assert "克雷贝尔远距离瞬狙" in html
     assert "APEX" in html
+
+
+def test_reused_source_path_and_restored_recording(tmp_path):
+    db = HighlightDatabase(tmp_path / "db")
+    path = tmp_path / "latest.mp4"
+    params = dict(file_path=path, duration_sec=30, width=640, height=360, fps=30)
+    old_id = db.upsert_video(file_hash="old", **params)
+    rec, = db.add_highlights(old_id, [_make_record(source_video=str(path))])
+    new_id = db.upsert_video(file_hash="new", **params)
+    assert new_id != old_id
+    assert db.query_highlights() == []
+    db.add_highlights(new_id, [])
+    assert db.get_scanned_video("new") is not None
+    restored = tmp_path / "original.mp4"
+    params["file_path"] = restored
+    assert db.upsert_video(file_hash="old", **params) == old_id
+    row, = db.query_highlights()
+    assert (row.id, row.source_video) == (rec.id, str(restored))
+
+
+def test_migrate_existing_library(tmp_path):
+    path = tmp_path / "legacy.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("""CREATE TABLE source_videos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, file_path TEXT NOT NULL UNIQUE,
+            file_name TEXT NOT NULL, file_hash TEXT NOT NULL, duration_sec REAL NOT NULL,
+            width INTEGER NOT NULL, height INTEGER NOT NULL, fps REAL NOT NULL,
+            scanned_at TEXT NOT NULL, highlight_count INTEGER NOT NULL DEFAULT 0)""")
+        conn.executemany("INSERT INTO source_videos VALUES (?, ?, 'video', ?, 10, 640, 360, 30, '', ?)",
+                         [(1, "a.mp4", "a", 1), (2, "b.mp4", "b", 0)])
+    db = HighlightDatabase(path)
+    assert db.get_scanned_video("a")["id"] == 1
+    assert db.get_scanned_video("b") is None
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []

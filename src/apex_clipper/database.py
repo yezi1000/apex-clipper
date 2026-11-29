@@ -8,14 +8,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from .materials import REVIEW_SCHEMA
 from .pricing import TokenUsage
 from .schemas import HighlightRecord, KillEvent
 
 
-SCHEMA_SQL = """
+SOURCE_TABLE = """
 CREATE TABLE IF NOT EXISTS source_videos (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    file_path TEXT NOT NULL UNIQUE,
+    file_path TEXT UNIQUE,
     file_name TEXT NOT NULL,
     file_hash TEXT NOT NULL,
     duration_sec REAL NOT NULL,
@@ -23,8 +24,12 @@ CREATE TABLE IF NOT EXISTS source_videos (
     height INTEGER NOT NULL,
     fps REAL NOT NULL,
     scanned_at TEXT NOT NULL,
-    highlight_count INTEGER NOT NULL DEFAULT 0
+    highlight_count INTEGER NOT NULL DEFAULT 0,
+    scan_complete INTEGER NOT NULL DEFAULT 0
 );
+"""
+
+SCHEMA_SQL = SOURCE_TABLE + """
 
 CREATE TABLE IF NOT EXISTS highlights (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -72,6 +77,7 @@ CREATE TABLE IF NOT EXISTS scan_usage (
     total_tokens INTEGER NOT NULL DEFAULT 0,
     cost_usd REAL NOT NULL DEFAULT 0.0,
     cost_cny REAL NOT NULL DEFAULT 0.0,
+    response_status TEXT NOT NULL DEFAULT 'unknown',
     recorded_at TEXT NOT NULL
 );
 
@@ -99,12 +105,27 @@ class HighlightDatabase:
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
-            conn.executescript(SCHEMA_SQL)
+            conn.executescript(SCHEMA_SQL + REVIEW_SCHEMA)
+            # SQLite requires a table rebuild to make the legacy unique path nullable.
+            conn.execute("PRAGMA foreign_keys = OFF")
+            conn.execute("BEGIN IMMEDIATE")
+            columns = [row["name"] for row in conn.execute("PRAGMA table_info(source_videos)")]
+            if "scan_complete" not in columns:
+                conn.execute(SOURCE_TABLE.replace("source_videos", "new_source_videos"))
+                fields = ", ".join(columns)
+                conn.execute(
+                    f"INSERT INTO new_source_videos ({fields}, scan_complete) "
+                    f"SELECT {fields}, highlight_count > 0 FROM source_videos"
+                )
+                conn.execute("DROP TABLE source_videos")
+                conn.execute("ALTER TABLE new_source_videos RENAME TO source_videos")
+            if "response_status" not in {r["name"] for r in conn.execute("PRAGMA table_info(scan_usage)")}:
+                conn.execute("ALTER TABLE scan_usage ADD COLUMN response_status TEXT NOT NULL DEFAULT 'unknown'")
 
     def get_scanned_video(self, file_hash: str) -> Optional[dict[str, Any]]:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT * FROM source_videos WHERE file_hash = ? LIMIT 1",
+                "SELECT * FROM source_videos WHERE file_hash = ? AND scan_complete = 1 AND file_path IS NOT NULL LIMIT 1",
                 (file_hash,),
             ).fetchone()
             return dict(row) if row else None
@@ -118,14 +139,17 @@ class HighlightDatabase:
         width: int,
         height: int,
         fps: float,
-        clear_existing_highlights: bool = False,
+        rescan: bool = False,
     ) -> int:
         now = _utc_now_iso()
         path_str = str(file_path.resolve())
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("UPDATE source_videos SET file_path = NULL WHERE file_path = ? AND file_hash != ?",
+                         (path_str, file_hash))
             row = conn.execute(
-                "SELECT id FROM source_videos WHERE file_path = ? OR file_hash = ? LIMIT 1",
-                (path_str, file_hash),
+                "SELECT id, file_path FROM source_videos WHERE file_hash = ? LIMIT 1",
+                (file_hash,),
             ).fetchone()
             if row:
                 video_id = int(row["id"])
@@ -133,14 +157,17 @@ class HighlightDatabase:
                     """
                     UPDATE source_videos
                     SET file_path = ?, file_name = ?, file_hash = ?,
-                        duration_sec = ?, width = ?, height = ?, fps = ?, scanned_at = ?
+                        duration_sec = ?, width = ?, height = ?, fps = ?
                     WHERE id = ?
                     """,
-                    (path_str, file_path.name, file_hash, duration_sec, width, height, fps, now, video_id),
+                    (path_str, file_path.name, file_hash, duration_sec, width, height, fps, video_id),
                 )
-                if clear_existing_highlights:
-                    conn.execute("DELETE FROM highlights WHERE video_id = ?", (video_id,))
-                    conn.execute("UPDATE source_videos SET highlight_count = 0 WHERE id = ?", (video_id,))
+                if row["file_path"] != path_str:
+                    conn.execute("UPDATE highlights SET source_video = ?, video_name = ? WHERE video_id = ?",
+                                 (path_str, file_path.name, video_id))
+                if rescan:
+                    conn.execute("UPDATE review_windows SET pending=1 WHERE video_id=?", (video_id,))
+                    conn.execute("UPDATE source_videos SET scan_complete = 0 WHERE id = ?", (video_id,))
                 return video_id
 
             cur = conn.execute(
@@ -153,10 +180,17 @@ class HighlightDatabase:
             )
             return int(cur.lastrowid)
 
-    def add_highlights(self, video_id: int, records: list[HighlightRecord]) -> list[HighlightRecord]:
+    def add_highlights(self, video_id: int, records: list[HighlightRecord], *, replace: bool = False) -> list[HighlightRecord]:
         now = _utc_now_iso()
         saved: list[HighlightRecord] = []
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            source = conn.execute("SELECT file_path, scan_complete FROM source_videos WHERE id = ?",
+                                  (video_id,)).fetchone()
+            if source is None or source["file_path"] is None:
+                raise ValueError("录像来源已更改，请重新扫描")
+            if replace or not source["scan_complete"]:
+                conn.execute("DELETE FROM highlights WHERE video_id = ?", (video_id,))
             for rec in records:
                 # Deduplicate overlapping segments from the same video
                 dup = conn.execute(
@@ -219,7 +253,7 @@ class HighlightDatabase:
                 "SELECT COUNT(*) AS c FROM highlights WHERE video_id = ?",
                 (video_id,),
             ).fetchone()["c"]
-            conn.execute("UPDATE source_videos SET highlight_count = ? WHERE id = ?", (int(cnt), video_id))
+            conn.execute("UPDATE source_videos SET highlight_count = ?, scanned_at = ?, scan_complete = 1 WHERE id = ?", (int(cnt), now, video_id))
         return saved
 
     def update_archive_path(self, highlight_id: int, archive_path: str) -> None:
@@ -236,6 +270,7 @@ class HighlightDatabase:
         video_name: str,
         stage: str,
         usage: TokenUsage,
+        response_status: str = "parsed",
     ) -> None:
         now = _utc_now_iso()
         with self._connect() as conn:
@@ -245,8 +280,8 @@ class HighlightDatabase:
                     video_id, video_name, stage, model,
                     input_tokens, cached_tokens, tool_use_tokens,
                     output_tokens, thought_tokens, total_tokens,
-                    cost_usd, cost_cny, recorded_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    cost_usd, cost_cny, response_status, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     video_id,
@@ -261,6 +296,7 @@ class HighlightDatabase:
                     usage.total_tokens,
                     usage.cost_usd,
                     usage.cost_cny,
+                    response_status,
                     now,
                 ),
             )
@@ -310,9 +346,11 @@ class HighlightDatabase:
         sort_by: str = "score",
         limit: Optional[int] = None,
     ) -> list[HighlightRecord]:
-        clauses: list[str] = []
+        clauses = ["video_id IN (SELECT id FROM source_videos WHERE file_path IS NOT NULL)"]
         params: list[Any] = []
 
+        if ids == []:
+            return []
         if ids:
             placeholders = ",".join("?" for _ in ids)
             clauses.append(f"id IN ({placeholders})")
@@ -383,6 +421,7 @@ class HighlightDatabase:
                 """
                 SELECT
                     COUNT(*) AS api_calls,
+                    COUNT(CASE WHEN response_status = 'invalid_response' THEN 1 END) AS invalid_responses,
                     COALESCE(SUM(input_tokens + tool_use_tokens), 0) AS input_tokens,
                     COALESCE(SUM(output_tokens + thought_tokens), 0) AS output_tokens,
                     COALESCE(SUM(total_tokens), 0) AS total_tokens,
@@ -419,6 +458,7 @@ class HighlightDatabase:
             "by_category": [dict(r) for r in cat_rows],
             "usage": {
                 "api_calls": int(usage_tot["api_calls"]),
+                "invalid_responses": int(usage_tot["invalid_responses"]),
                 "input_tokens": int(usage_tot["input_tokens"]),
                 "output_tokens": int(usage_tot["output_tokens"]),
                 "total_tokens": int(usage_tot["total_tokens"]),

@@ -31,6 +31,7 @@ import os
 import shutil
 import subprocess
 import sys
+from uuid import uuid4
 from pathlib import Path
 
 
@@ -102,7 +103,7 @@ bgm_path = str(args.get("bgm", "") or "").strip()
 aspect = str(args.get("aspect", "16:9"))
 draft_name = str(args.get("draft_name", "") or "").strip()
 
-work_dir = project_dir / "data" / "cache" / "antigravity_runs"
+work_dir = project_dir / "data" / "cache" / "antigravity_runs" / uuid4().hex
 work_dir.mkdir(parents=True, exist_ok=True)
 coarse_manifest_path = work_dir / "coarse_manifest.json"
 coarse_results_path = work_dir / "coarse_results.json"
@@ -264,6 +265,7 @@ else:
                 "start_sec": iv["start_sec"],
                 "end_sec": iv["end_sec"],
                 "highlights": res.get("highlights", []),
+                "events": res.get("events"),
             }
         )
     fine_results_path.write_text(
@@ -277,6 +279,8 @@ else:
     import_args = [
         "import-highlights",
         str(fine_results_path),
+        "--result-json",
+        str(work_dir / "imported.json"),
         "--min-score",
         str(min_score),
     ]
@@ -287,16 +291,23 @@ else:
     log(_run_cli(project_dir, import_args))
     log(_run_cli(project_dir, ["stats"]))
 
-    if do_export_jy:
-        jy_args = ["export-jy", "--min-score", str(max(min_score, 7.0)), "--aspect", aspect]
+    imported = json.loads((work_dir / "imported.json").read_text(encoding="utf-8"))
+    eligible = [row for row in imported if row["score"] >= max(min_score, 7.0)]
+    eligible.sort(key=lambda row: (-row["score"], -row["knocks"], row["id"]))
+    export_ids = ",".join(str(row["id"]) for row in eligible[:12])
+    if (do_export_jy or do_export_mp4) and not export_ids:
+        log("本批没有达到导出评分的高光，跳过导出。")
+
+    if do_export_jy and export_ids:
+        jy_args = ["export-jy", "--ids", export_ids, "--aspect", aspect]
         if bgm_path:
             jy_args.extend(["--bgm", bgm_path])
         if draft_name:
             jy_args.extend(["--name", draft_name])
         log(_run_cli(project_dir, jy_args))
 
-    if do_export_mp4:
-        mp4_args = ["export-mp4", "--min-score", str(max(min_score, 7.0)), "--aspect", aspect, "--flash"]
+    if do_export_mp4 and export_ids:
+        mp4_args = ["export-mp4", "--ids", export_ids, "--aspect", aspect, "--flash"]
         if bgm_path:
             mp4_args.extend(["--bgm", bgm_path])
         log(_run_cli(project_dir, mp4_args))

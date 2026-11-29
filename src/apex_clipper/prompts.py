@@ -33,7 +33,7 @@ def build_coarse_user_prompt(chunk_duration_sec: float, chunk_index: int) -> str
     dur_str = _fmt_mmss(chunk_duration_sec)
     return (
         f"这是整局 Apex 英雄录像的第 {chunk_index + 1} 段代理视频，顶部黄色时间码从 00:00 到 {dur_str}。\n"
-        f"请逐一找出其中所有值得精剪评估的击倒、击杀、灭队、残局反杀、狙击爆头、吃鸡决胜圈或搞笑下饭片段。\n"
+        f"请逐一找出其中所有可见或疑似玩家击倒（包括普通单杀），以及、击杀、灭队、残局反杀、狙击爆头、吃鸡决胜圈或搞笑下饭片段。\n"
         f"务必直接读取画面顶部中央的黄色时间码，按 'MM:SS' 格式填写 start_time 和 end_time（范围必须在 00:00 到 {dur_str} 之间）。"
     )
 
@@ -61,7 +61,8 @@ FINE_SYSTEM_PROMPT = """你是一位顶级的《Apex 英雄》(Apex Legends) Fra
    - **6.5 - 7.9 (B级可用)**：漂亮的单杀爆头/一梭子、常规双杀、还不错的身法拉枪或有趣下饭失误。
    - **5.5 - 6.4 (C级一般)**：常规对枪击倒补人，可留可不留。
    - **< 5.5 或无明显高光**：仅远距离蹭甲、搜物资、拉人、队友收割自己混助攻 → 将 `is_valid_highlight` 设为 `false`。
-5. 如果这段较长的团战里包含 2 段以上各自独立的高光（例如先灭一队，间隔后又劝架收一队），可以在 `highlights` 数组里分别拆成两条。"""
+5. 独立填写 events：列出每个玩家击倒、无先前击倒的直接淘汰，普通单杀也要记录。一个目标先击倒再补掉只记一次。归属不确定填 uncertain，明确是队友的击倒跳过。即使 highlights 为空也要输出 events。
+6. 如果这段较长的团战里包含 2 段以上各自独立的高光（例如先灭一队，间隔后又劝架收一队），可以在 `highlights` 数组里分别拆成两条。"""
 
 
 def build_fine_user_prompt(clip_duration_sec: float, coarse_hint: str = "") -> str:

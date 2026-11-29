@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import webbrowser
 from datetime import datetime
@@ -20,7 +21,9 @@ from .dashboard import generate_dashboard
 from .database import HighlightDatabase
 from .export_ffmpeg import archive_highlights, export_montage_mp4
 from .export_jianying import export_jianying_draft
-from .ffmpeg_utils import discover_videos
+from .ffmpeg_utils import discover_videos, probe_video, compute_fast_file_hash
+from .review import ReviewLibrary
+from .review_server import serve
 from .scanner import ApexMatchScanner
 
 app = typer.Typer(
@@ -103,7 +106,9 @@ def cmd_presets() -> None:
 
 @app.command("scan")
 def cmd_scan(
-    input_path: Path = typer.Argument(..., help="整局 Apex 录像文件或文件夹路径"),
+    input_path: list[Path] = typer.Argument(..., help="一个或多个录像文件、文件夹"),
+    stage: str = typer.Option("all", "--stage", help="all / coarse / fine；fine 复用已存区间"),
+    windows: Optional[str] = typer.Option(None, "--windows", help="单个录像待精析的区间 ID，以逗号分隔"),
     config: Optional[Path] = typer.Option(None, "--config", "-c", help="自定义 config.yaml 路径"),
     preset: Optional[str] = typer.Option(None, "--preset", "-p", help="快捷预设档位: quality / balanced / budget"),
     service_tier: Optional[str] = typer.Option(None, "--service-tier", help="API 计费推理层: standard / flex(半价) / priority"),
@@ -113,7 +118,7 @@ def cmd_scan(
     fine_thinking: Optional[str] = typer.Option(None, "--fine-thinking", help="Stage 2 思考深度: low / medium / high"),
     coarse_fps: Optional[float] = typer.Option(None, "--coarse-fps", help="Stage 1 粗扫采样帧率 (默认 1.5)"),
     fine_fps: Optional[float] = typer.Option(None, "--fine-fps", help="Stage 2 精析采样帧率 (如 3.0 或 6.0)"),
-    min_score: Optional[float] = typer.Option(None, "--min-score", help="覆盖入库最低评分阈值 (1.0-10.0)"),
+    min_score: Optional[float] = typer.Option(None, "--min-score", help="覆盖推荐片段最低评分 (1.0-10.0)"),
     force: bool = typer.Option(False, "--force", "-f", help="强制重新扫描已入库的视频"),
     agentic: bool = typer.Option(False, "--agentic", help="Stage 1 粗扫启用 Gemini Agentic 动态视频导航模式"),
     archive: bool = typer.Option(False, "--archive", "-a", help="扫描完成后自动无损切出分类短片"),
@@ -143,11 +148,14 @@ def cmd_scan(
     if agentic:
         cfg.gemini.coarse_processing = "agentic"
 
-    videos = discover_videos(input_path, recursive=recursive)
+    videos = list(dict.fromkeys(v for path in input_path for v in discover_videos(path, recursive=recursive)))
     if not videos:
         console.print(f"[yellow]未在 {input_path} 下找到视频文件。[/yellow]")
         raise typer.Exit(code=1)
 
+    if stage not in {"all", "coarse", "fine"} or (windows and (stage != "fine" or len(videos) != 1)):
+        raise typer.BadParameter("--stage 可选 all/coarse/fine；--windows 仅适用于单局 fine")
+    window_ids = set(_parse_ids(windows) or [])
     db = _open_db(cfg)
     scanner = ApexMatchScanner(cfg, db, progress_cb=lambda m: console.print(m))
 
@@ -155,7 +163,7 @@ def cmd_scan(
     console.print(
         Panel.fit(
             f"待扫描录像: [bold]{len(videos)}[/bold] 个{preset_tag}\n"
-            f"计费推理层: [yellow]{cfg.gemini.service_tier}[/yellow] | 入库门槛: {cfg.library.min_score_to_keep}\n"
+            f"计费推理层: [yellow]{cfg.gemini.service_tier}[/yellow] | 推荐门槛: {cfg.library.min_score_to_keep}\n"
             f"Stage 1 粗扫: [cyan]{cfg.gemini.coarse_model}[/cyan] ({cfg.gemini.coarse_processing}, {cfg.proxy.coarse_fps}fps, think={cfg.gemini.coarse_thinking_level})\n"
             f"Stage 2 精析: [magenta]{cfg.gemini.fine_model}[/magenta] ({cfg.proxy.fine_fps}fps, think={cfg.gemini.fine_thinking_level})",
             title="Apex Clipper · Gemini API 扫描",
@@ -169,7 +177,7 @@ def cmd_scan(
     total_cny = 0.0
     for idx, vp in enumerate(videos, start=1):
         console.rule(f"[{idx}/{len(videos)}] {vp.name}")
-        summary = scanner.scan_video(vp, force=force)
+        summary = scanner.scan_video(vp, force=force, stage=stage, window_ids=window_ids)
         total_saved += summary.saved_highlights
         total_in_tok += summary.input_tokens
         total_out_tok += summary.output_tokens
@@ -247,8 +255,9 @@ def cmd_prepare_fine(
 @app.command("import-highlights")
 def cmd_import_highlights(
     fine_results_json: Path = typer.Argument(..., help="Stage 2 Subagent 汇总输出的精析结果 JSON"),
+    result_json: Optional[Path] = typer.Option(None, "--result-json", help="写出本次入库的片段 ID 和评分"),
     config: Optional[Path] = typer.Option(None, "--config", "-c"),
-    min_score: Optional[float] = typer.Option(None, "--min-score", help="覆盖入库最低评分阈值"),
+    min_score: Optional[float] = typer.Option(None, "--min-score", help="覆盖推荐片段最低评分"),
     force: bool = typer.Option(False, "--force", "-f", help="覆盖同一录像已有的高光记录"),
     archive: bool = typer.Option(False, "--archive", "-a", help="入库后立即按分类无损切出归档短片"),
     no_dashboard: bool = typer.Option(False, "--no-dashboard", help="跳过刷新本地 HTML 看板"),
@@ -269,8 +278,11 @@ def cmd_import_highlights(
         f"新入库 {result['highlights_saved']} 条高光（IDs: {result['highlight_ids']}）。"
     )
 
-    if archive and result["highlight_ids"]:
-        records = db.query_highlights(ids=result["highlight_ids"])
+    records = db.query_highlights(ids=result["highlight_ids"])
+    if result_json:
+        result_json.write_text(json.dumps([{"id": r.id, "score": r.score, "knocks": r.knock_count} for r in records]),
+                               encoding="utf-8")
+    if archive and records:
         archive_highlights(db, records, cfg, lossless=True, progress_cb=lambda m: console.print(m))
 
     if not no_dashboard:
@@ -355,7 +367,7 @@ def cmd_stats(
     cost_line = ""
     if usage.get("api_calls", 0) > 0:
         cost_line = (
-            f"\n累计 API 消耗:  [bold cyan]{usage['api_calls']}[/bold cyan] 次调用 | "
+            f"\n累计 API 消耗:  [bold cyan]{usage['api_calls']}[/bold cyan] 次调用（响应无效 {usage['invalid_responses']} 次） | "
             f"in={usage['input_tokens'] / 1000:.1f}K / out+think={usage['output_tokens'] / 1000:.1f}K | "
             f"[bold yellow]${usage['cost_usd']:.4f} (¥{usage['cost_cny']:.2f})[/bold yellow]"
         )
@@ -469,9 +481,25 @@ def cmd_detect_beats(
     )
 
 
+@app.command("review")
+def cmd_review(sources: Optional[list[Path]] = typer.Argument(None, help="可选：直接登记原片以手工补片"),
+               config: Optional[Path] = typer.Option(None, "--config", "-c"),
+               port: int = typer.Option(0, min=0, max=65535),
+               open_browser: bool = typer.Option(True, "--open/--no-open")) -> None:
+    """打开本地审片台，审核素材、手动补片及编排跨录像剪辑单。"""
+    cfg = load_config(config)
+    db = _open_db(cfg)
+    for source in dict.fromkeys(v for p in sources or [] for v in discover_videos(p)):
+        meta = probe_video(source)
+        db.upsert_video(file_path=source, file_hash=compute_fast_file_hash(source),
+                        duration_sec=meta.duration_sec,width=meta.width,height=meta.height,fps=meta.fps)
+    serve(ReviewLibrary(db, cfg.library.min_score_to_keep), port, open_browser, config)
+
+
 @app.command("export-mp4")
 def cmd_export_mp4(
     config: Optional[Path] = typer.Option(None, "--config", "-c"),
+    cut_list: Optional[int] = typer.Option(None, "--cut-list", help="按剪辑单顺序和切点导出"),
     ids: Optional[str] = typer.Option(None, "--ids", help="指定高光 ID，逗号分隔，如 3,1,8"),
     min_score: float = typer.Option(7.5, "--min-score", help="最低评分（指定 --ids 时忽略）"),
     min_knocks: Optional[int] = typer.Option(None, "--min-knocks"),
@@ -491,7 +519,9 @@ def cmd_export_mp4(
     db = _open_db(cfg)
     explicit_ids = _parse_ids(ids)
 
-    records = db.query_highlights(
+    if cut_list is not None and explicit_ids:
+        raise typer.BadParameter("--ids 与 --cut-list 只能选择一个")
+    records = ReviewLibrary(db).export_records(cut_list) if cut_list is not None else db.query_highlights(
         ids=explicit_ids,
         min_score=None if explicit_ids else min_score,
         min_knocks=min_knocks,
@@ -516,7 +546,8 @@ def cmd_export_mp4(
         records,
         beat_grid=beat_grid,
         align_drop=align_drop,
-        preserve_order=bool(explicit_ids),
+        preserve_order=bool(explicit_ids) or cut_list is not None,
+        lock_bounds=cut_list is not None,
     )
 
     out_path = output or (
@@ -541,6 +572,7 @@ def cmd_export_mp4(
 @app.command("export-jy")
 def cmd_export_jy(
     config: Optional[Path] = typer.Option(None, "--config", "-c"),
+    cut_list: Optional[int] = typer.Option(None, "--cut-list", help="按剪辑单顺序和切点导出"),
     ids: Optional[str] = typer.Option(None, "--ids", help="指定高光 ID，逗号分隔，如 3,1,8"),
     min_score: float = typer.Option(7.5, "--min-score", help="最低评分（指定 --ids 时忽略）"),
     min_knocks: Optional[int] = typer.Option(None, "--min-knocks"),
@@ -553,6 +585,7 @@ def cmd_export_jy(
     fps: Optional[int] = typer.Option(None, "--fps", help="草稿帧率，默认 60"),
     captions: bool = typer.Option(True, "--captions/--no-captions", help="是否自动生成字幕轨"),
     name: Optional[str] = typer.Option(None, "--name", help="剪映草稿名称"),
+    overwrite: bool = typer.Option(False, "--overwrite", help="成功生成新草稿后替换同名旧稿"),
     draft_root: Optional[Path] = typer.Option(None, "--draft-root", help="自定义剪映草稿根目录"),
 ) -> None:
     """使用 pyJianYingDraft 一键生成原生剪映草稿（无损引用高清原片 + 自动卡点 + 音量关键帧 + 字幕）。"""
@@ -560,7 +593,9 @@ def cmd_export_jy(
     db = _open_db(cfg)
     explicit_ids = _parse_ids(ids)
 
-    records = db.query_highlights(
+    if cut_list is not None and explicit_ids:
+        raise typer.BadParameter("--ids 与 --cut-list 只能选择一个")
+    records = ReviewLibrary(db).export_records(cut_list) if cut_list is not None else db.query_highlights(
         ids=explicit_ids,
         min_score=None if explicit_ids else min_score,
         min_knocks=min_knocks,
@@ -585,13 +620,15 @@ def cmd_export_jy(
         records,
         beat_grid=beat_grid,
         align_drop=align_drop,
-        preserve_order=bool(explicit_ids),
+        preserve_order=bool(explicit_ids) or cut_list is not None,
+        lock_bounds=cut_list is not None,
     )
 
     draft_dir = export_jianying_draft(
         planned,
         cfg,
         draft_name=name,
+        allow_replace=overwrite,
         draft_root=draft_root,
         bgm_path=bgm,
         bgm_start_sec=bgm_start,

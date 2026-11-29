@@ -1,0 +1,858 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  />
+  <title>Apex Clipper · 审片台</title
+  ><style>
+    :root {
+      color-scheme: dark;
+      font:
+        15px/1.5 "Segoe UI",
+        "Microsoft YaHei",
+        sans-serif;
+      background: #111418;
+      color: #edf1f5;
+    }
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+    }
+    header,
+    main {
+      max-width: 1580px;
+      margin: auto;
+      padding: 18px 3vw;
+    }
+    header {
+      display: flex;
+      align-items: baseline;
+      gap: 16px;
+      border-bottom: 1px solid #343a42;
+    }
+    header b {
+      color: #f3b477;
+      letter-spacing: 0.08em;
+    }
+    h1,
+    h2,
+    p {
+      margin: 0;
+    }
+    h1 {
+      font-size: 23px;
+    }
+    h2 {
+      font-size: 17px;
+    }
+    main {
+      display: grid;
+      grid-template-columns: minmax(230px, 1fr) minmax(350px, 2.4fr) minmax(
+          230px,
+          1fr
+        );
+      gap: 22px;
+    }
+    section,
+    aside {
+      min-width: 0;
+    }
+    .toolbar,
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 7px;
+      margin: 10px 0;
+    }
+    button,
+    input,
+    select {
+      font: inherit;
+      color: inherit;
+      background: #20262c;
+      border: 1px solid #404850;
+      border-radius: 5px;
+      padding: 5px 8px;
+    }
+    button {
+      cursor: pointer;
+    }
+    button:hover,
+    button:focus-visible {
+      border-color: #f3b477;
+    }
+    button:disabled {
+      opacity: 0.45;
+      cursor: default;
+    }
+    .primary {
+      background: #edb37b;
+      color: #191512;
+      border-color: transparent;
+      font-weight: 650;
+    }
+    #timeline {
+      position: relative;
+      height: 34px;
+      margin: 6px 4px;
+      background: linear-gradient(
+        transparent 15px,
+        #495159 15px,
+        #495159 18px,
+        transparent 18px
+      );
+      cursor: crosshair;
+    }
+    #timeline span {
+      position: absolute;
+      top: 1px;
+      transform: translateX(-50%);
+      font:
+        12px/29px "Segoe UI",
+        sans-serif;
+      color: #f3b477;
+      background: #272623;
+      padding: 0 4px;
+      border-radius: 3px;
+      border-bottom: 2px solid #edb37b;
+    }
+    video {
+      width: 100%;
+      display: block;
+      background: #080a0c;
+      aspect-ratio: 16/9;
+      border-radius: 6px;
+    }
+    .queue {
+      max-height: 68vh;
+      overflow: auto;
+    }
+    .card {
+      display: block;
+      width: 100%;
+      text-align: left;
+      padding: 9px 10px;
+      margin-bottom: 4px;
+    }
+    .card[aria-current="true"] {
+      border-color: #f3b477;
+      background: #302a26;
+    }
+    small,
+    label {
+      color: #b3bfc8;
+    }
+    small {
+      display: block;
+    }
+    input[type="number"] {
+      width: 85px;
+    }
+    select {
+      max-width: 100%;
+    }
+    #note {
+      color: #f3b477;
+      min-height: 1.5em;
+    }
+    code {
+      display: block;
+      overflow-wrap: anywhere;
+      color: #d6c3b2;
+    }
+    details {
+      margin-top: 16px;
+      border-top: 1px solid #394049;
+      padding: 10px 0;
+    }
+    summary {
+      cursor: pointer;
+    }
+    .title {
+      margin: 10px 0;
+    }
+    @media (max-width: 960px) {
+      main {
+        grid-template-columns: minmax(200px, 1fr) 2fr;
+      }
+      aside:last-child {
+        grid-column: 1/-1;
+      }
+      .queue {
+        max-height: 40vh;
+      }
+    }
+    @media (max-width: 650px) {
+      main {
+        display: flex;
+        flex-direction: column;
+      }
+      .queue {
+        max-height: 22vh;
+      }
+      header,
+      main {
+        padding: 12px;
+      }
+    }
+  </style>
+  <header>
+    <b>APEX CLIPPER</b>
+    <h1>审片台</h1>
+  </header>
+  <main>
+    <aside>
+      <h2>素材库</h2>
+      <div class="toolbar">
+        <select id="source" aria-label="录像"></select>
+        <select id="filter" aria-label="筛选">
+          <option value="all">全部候选</option>
+          <option value="rec">推荐</option>
+          <option value="uncertain">待确认</option>
+          <option value="star">已收藏</option>
+          <option value="rejected">误识别</option>
+        </select>
+        <select id="kind" aria-label="素材类型">
+          <option value="">全部类型</option>
+          <option value="kill">逐杀</option>
+          <option value="scene">整波</option>
+          <option value="manual">手动</option>
+        </select>
+        <select id="sort" aria-label="排序">
+          <option value="time">整局回顾</option>
+          <option value="aim">枪法</option>
+          <option value="clutch">残局</option>
+          <option value="score">评分</option>
+        </select>
+        <input
+          id="search"
+          placeholder="搜索武器、标题或标签"
+          aria-label="搜索素材"
+        />
+      </div>
+      <small id="counts"></small>
+      <div class="queue" id="queue"></div>
+      <details>
+        <summary>粗扫区间</summary>
+        <div id="windows"></div>
+      </details>
+    </aside>
+    <section>
+      <h2 id="title" class="title">选择素材或录像</h2>
+      <video id="player" controls preload="metadata"></video>
+      <div id="timeline" aria-label="片段时间轴"></div>
+      <div class="row">
+        <button id="replay">爆点前重播</button
+        ><label
+          ><input id="loopBounds" type="checkbox" checked />到出点暂停</label
+        ><button id="compat">兼容预览 · 30 秒</button><small id="clock"></small>
+      </div>
+      <div class="row" id="cuts"></div>
+      <div class="row">
+        <button id="save">保存切点</button><button id="star">收藏 ★</button
+        ><button id="next">下一条 X</button><button id="undo">撤销 Z</button
+        ><button id="reject">误识别</button
+        ><button id="confirm">确认归属</button>
+      </div>
+      <div class="row">
+        <button class="primary" id="add">加入当前剪辑单 +</button>
+      </div>
+      <div class="row" id="relink"></div>
+      <p id="note" role="status"></p>
+      <details>
+        <summary>手动补片 / 新增精析区间</summary>
+        <p><small>选择原录像，设置上方入点、爆点和出点后保存。</small></p>
+        <div class="row">
+          <input
+            id="caption"
+            placeholder="片段名称"
+            aria-label="手动片段名称"
+          /><button id="manual">保存手动素材</button
+          ><button id="windowBtn">加入待精析</button>
+        </div>
+      </details>
+    </section>
+    <aside>
+      <h2>剪辑单</h2>
+      <div class="row">
+        <select id="project" aria-label="当前剪辑单"></select>
+      </div>
+      <div class="row">
+        <input
+          id="name"
+          placeholder="新剪辑单名称"
+          aria-label="新剪辑单名称"
+        /><button id="create">新建</button
+        ><button id="top">用推荐前 12 条新建</button>
+      </div>
+      <div id="items"></div>
+      <div id="export"></div>
+    </aside>
+  </main>
+  <script>
+    "use strict";
+    const el = (id) => document.getElementById(id),
+      player = el("player");
+    let state,
+      selected = null,
+      activeVideo = null,
+      projectId = null,
+      editing = null,
+      offset = 0,
+      last = null,
+      visible = [],
+      seekTo = 0,
+      busy = false;
+    const names = { kill: "逐杀", scene: "整波", manual: "手动" };
+    function msg(s) {
+      el("note").textContent = s;
+    }
+    function node(tag, text) {
+      const n = document.createElement(tag);
+      n.textContent = text;
+      return n;
+    }
+    function btn(text, run) {
+      const b = node("button", text);
+      b.onclick = () => safe(run);
+      return b;
+    }
+    async function safe(fn) {
+      try {
+        await fn();
+      } catch (e) {
+        msg(e.message);
+      }
+    }
+    function options(sel, pairs, value) {
+      sel.replaceChildren(...pairs.map(([v, s]) => new Option(s, v)));
+      sel.value = value;
+    }
+    function proj() {
+      return state.lists.find((p) => p.id === projectId);
+    }
+    function current() {
+      return state.assets.find((a) => a.key === selected);
+    }
+    function videoName(id) {
+      return state.videos.find((v) => v.id === id)?.file_name || "原片不可用";
+    }
+    function sec(v) {
+      return Number(v).toFixed(2);
+    }
+    function bounds() {
+      return Object.fromEntries(
+        ["start", "peak", "end"].map((k) => [k, Number(el(k).value)]),
+      );
+    }
+    async function refresh() {
+      const r = await fetch("/api/state");
+      if (!r.ok) throw Error("无法读取素材库");
+      state = await r.json();
+      const source = el("source").value || "all";
+      options(
+        el("source"),
+        [["all", "所有录像"], ...state.videos.map((v) => [v.id, v.file_name])],
+        source,
+      );
+      if (!proj()) projectId = state.lists[0]?.id;
+      options(
+        el("project"),
+        state.lists.map((p) => [p.id, p.name]),
+        projectId,
+      );
+      draw();
+    }
+    async function change(op, payload) {
+      if (busy) throw Error("正在保存");
+      busy = true;
+      try {
+        const r = await fetch("/api/" + op, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await r.json();
+        if (!r.ok) throw Error(data.error);
+        await refresh();
+        return data.value;
+      } finally {
+        busy = false;
+      }
+    }
+    function view(id, t, compat = false) {
+      if (!id) return;
+      const file = "/media/" + id;
+      if (compat) {
+        offset = Math.floor(Math.max(0, t - 3));
+        seekTo = t - offset;
+        player.src = "/preview/" + id + "?start=" + offset;
+      } else if (
+        activeVideo !== id ||
+        !player.getAttribute("src") ||
+        player.getAttribute("src") !== file
+      ) {
+        offset = 0;
+        seekTo = t;
+        player.src = file;
+      } else if (player.readyState) player.currentTime = t;
+      else seekTo = t;
+      activeVideo = id;
+    }
+    player.onloadedmetadata = () => {
+      player.currentTime = Math.min(seekTo, player.duration || seekTo);
+    };
+    player.onerror = () => msg("浏览器无法播放原片，可切换到兼容预览");
+    player.ontimeupdate = () => {
+      const t = player.currentTime + offset;
+      el("clock").textContent = sec(t) + " 秒 · 原片时间";
+      if (
+        !player.paused &&
+        el("loopBounds").checked &&
+        t >= Number(el("end").value)
+      )
+        player.pause();
+    };
+    let regionStart = 0,
+      regionEnd = 1;
+    function timeline() {
+      const bar = el("timeline");
+      bar.replaceChildren();
+      const b = bounds();
+      regionStart = Math.max(0, b.start - 2);
+      regionEnd = Math.max(regionStart + 0.5, b.end + 2);
+      for (const [k, t] of [
+        ["入", b.start],
+        ["爆", b.peak],
+        ["出", b.end],
+      ]) {
+        const mark = node("span", k);
+        mark.style.left =
+          (100 * (t - regionStart)) / (regionEnd - regionStart) + "%";
+        bar.append(mark);
+      }
+    }
+    el("timeline").onclick = (e) => {
+      if (!activeVideo) return;
+      const box = el("timeline").getBoundingClientRect();
+      const t =
+        regionStart +
+        ((regionEnd - regionStart) * (e.clientX - box.left)) / box.width;
+      view(activeVideo, t, player.src.includes("/preview/"));
+    };
+    function focusRecord(record, id, title) {
+      player.pause();
+      el("title").textContent = title;
+      for (const [k, f] of [
+        ["start", "start_sec"],
+        ["peak", "peak_moment_sec"],
+        ["end", "end_sec"],
+      ])
+        el(k).value = sec(record[f]);
+      timeline();
+      view(id, Math.max(record.start_sec, record.peak_moment_sec - 3));
+    }
+    function select(m) {
+      if (!m) return;
+      editing = null;
+      selected = m.key;
+      focusRecord(
+        m.record,
+        m.video_id,
+        m.record.hook_caption || m.record.category,
+      );
+      msg("");
+      draw();
+    }
+    function order(m) {
+      const r = m.record;
+      switch (el("sort").value) {
+        case "aim":
+          return (
+            -(
+              Number(r.tags.includes("一梭子")) + Number(r.headshot_count > 0)
+            ) *
+              1000 -
+            r.knock_count
+          );
+        case "clutch":
+          return -(
+            Number(r.is_clutch) * 100 +
+            Number(r.is_squad_wipe) * 10 +
+            Number(r.is_shield_swap)
+          );
+        case "score":
+          return -r.score;
+        default:
+          return 0;
+      }
+    }
+    function draw() {
+      const source = el("source").value,
+        f = el("filter").value,
+        q = el("search").value.toLowerCase();
+      const pool = state.assets.filter(
+        (m) => source === "all" || m.video_id === Number(source),
+      );
+      visible = pool
+        .filter(
+          (m) =>
+            (!el("kind").value || el("kind").value === m.kind) &&
+            (f === "rejected"
+              ? m.status === "rejected"
+              : m.status !== "rejected" &&
+                (f === "all" ||
+                  (f === "rec" && m.recommended) ||
+                  (f === "uncertain" && m.uncertain) ||
+                  (f === "star" && m.status === "star"))) &&
+            [m.record.hook_caption, ...m.record.weapons, ...m.record.tags]
+              .join(" ")
+              .toLowerCase()
+              .includes(q),
+        )
+        .sort(
+          (a, b) =>
+            order(a) - order(b) ||
+            a.video_id - b.video_id ||
+            a.record.peak_moment_sec - b.record.peak_moment_sec,
+        );
+      el("counts").textContent =
+        "当前 " +
+        visible.length +
+        " / " +
+        pool.length +
+        " 条 · 待确认 " +
+        pool.filter((m) => m.uncertain).length;
+      el("queue").replaceChildren(
+        ...visible.map((m) => {
+          const b = btn(m.record.hook_caption || m.record.category, () =>
+            select(m),
+          );
+          b.className = "card";
+          b.setAttribute("aria-current", !editing && selected === m.key);
+          b.append(
+            node(
+              "small",
+              names[m.kind] +
+                " · " +
+                videoName(m.video_id) +
+                " · " +
+                sec(m.record.peak_moment_sec) +
+                "s" +
+                (m.status === "star" ? " ★" : "") +
+                (m.status === "seen" ? " · 已看" : "") +
+                (m.uncertain ? " · 待确认" : ""),
+            ),
+          );
+          return b;
+        }),
+      );
+      el("windows").replaceChildren(
+        ...state.windows
+          .filter((w) => source === "all" || w.video_id === Number(source))
+          .map((w) =>
+            btn(
+              "#" +
+                w.id +
+                " " +
+                (w.pending ? "待精析" : "已精析") +
+                " · " +
+                w.hint,
+              () => {
+                selected = null;
+                editing = null;
+                focusRecord(
+                  {
+                    start_sec: w.start,
+                    end_sec: w.end,
+                    peak_moment_sec: (w.start + w.end) / 2,
+                  },
+                  w.video_id,
+                  "区间 #" + w.id,
+                );
+                draw();
+              },
+            ),
+          ),
+      );
+      if (!visible.length)
+        el("queue").append(
+          node(
+            "small",
+            state.videos.length
+              ? "此筛选没有素材。可选择录像并手动补片。"
+              : "先扫描录像，或用 review 加原片路径开始手工选片。",
+          ),
+        );
+      const p = proj();
+      el("items").replaceChildren(
+        ...(p?.items || []).map((it, i) => {
+          const d = node("div", "");
+          const t = btn(
+            i + 1 + ". " + (it.record.hook_caption || it.record.category),
+            () => {
+              editing = { index: i, revision: p.revision };
+              selected = null;
+              focusRecord(
+                it.record,
+                it.video_id,
+                "剪辑单 · " + it.record.hook_caption,
+              );
+              draw();
+            },
+          );
+          d.append(
+            t,
+            node(
+              "small",
+              videoName(it.video_id) +
+                " · " +
+                sec(it.record.duration_sec) +
+                "s",
+            ),
+          );
+          const action = (op, extra) =>
+            change(op, {
+              list_id: p.id,
+              revision: p.revision,
+              index: i,
+              ...extra,
+            }).then(() => {
+              editing = null;
+              draw();
+            });
+          if (i) d.append(btn("↑", () => action("move", { to: i - 1 })));
+          if (i < p.items.length - 1)
+            d.append(btn("↓", () => action("move", { to: i + 1 })));
+          d.append(btn("移出", () => action("remove", {})));
+          return d;
+        }),
+      );
+      el("export").replaceChildren();
+      if (p?.items.length) {
+        for (const cmd of ["export-jy", "export-mp4"]) {
+          const config = state.config
+            ? " --config '" + state.config.replaceAll("'", "''") + "'"
+            : "";
+          const line = "apex-clipper " + cmd + " --cut-list " + p.id + config;
+          el("export").append(
+            btn(
+              "复制 " + (cmd === "export-jy" ? "剪映" : "MP4") + " 导出命令",
+              async () => {
+                await navigator.clipboard.writeText(line);
+                msg(line);
+              },
+            ),
+            node("code", line),
+          );
+        }
+      }
+      el("relink").replaceChildren();
+      if (current()?.needs_match) {
+        const targets = state.assets.filter(
+          (m) =>
+            m.video_id === current().video_id &&
+            m.kind === current().kind &&
+            m.key !== selected &&
+            !m.needs_match,
+        );
+        if (targets.length) {
+          const choices = node("select", "");
+          options(
+            choices,
+            targets.map((m) => [
+              m.key,
+              sec(m.record.peak_moment_sec) + "s " + m.record.hook_caption,
+            ]),
+            targets[0].key,
+          );
+          el("relink").append(
+            choices,
+            btn("关联重扫结果", async () => {
+              const key = await change("relink", {
+                key: selected,
+                target: choices.value,
+              });
+              select(state.assets.find((m) => m.key === key));
+            }),
+          );
+        }
+      }
+      for (const k of ["star", "next", "reject", "confirm", "add"])
+        el(k).disabled = !current() || (k === "add" && !p);
+      el("save").disabled = !current() && !editing;
+      el("undo").disabled = !last;
+      el("confirm").hidden = !current()?.uncertain || current()?.needs_match;
+      el("star").textContent =
+        current()?.status === "star" ? "取消收藏 K" : "收藏 ★ K";
+    }
+    for (const [id, label, key] of [
+      ["start", "入点", "I"],
+      ["peak", "爆点", "P"],
+      ["end", "出点", "O"],
+    ]) {
+      const input = node("input", "");
+      input.type = "number";
+      input.id = id;
+      input.step = ".01";
+      input.value = id === "end" ? 5 : 0;
+      input.oninput = timeline;
+      const l = node("label", label + " ");
+      l.append(input);
+      el("cuts").append(
+        l,
+        btn("取当前帧 " + key, () => {
+          input.value = sec(player.currentTime + offset);
+          timeline();
+        }),
+      );
+    }
+    function click(id, fn) {
+      el(id).onclick = () => safe(fn);
+    }
+    for (const id of ["filter", "kind", "sort", "search"])
+      el(id).oninput = () => {
+        draw();
+        if (!visible.some((m) => m.key === selected)) {
+          selected = null;
+          editing = null;
+          if (visible.length) select(visible[0]);
+          else draw();
+        }
+      };
+    el("source").onchange = () => {
+      selected = null;
+      editing = null;
+      draw();
+      if (visible.length) select(visible[0]);
+      else if (el("source").value !== "all") {
+        const id = Number(el("source").value),
+          v = state.videos.find((v) => v.id === id);
+        focusRecord(
+          {
+            start_sec: 0,
+            peak_moment_sec: 0,
+            end_sec: Math.min(v.duration_sec, 5),
+          },
+          id,
+          v.file_name,
+        );
+      }
+    };
+    el("project").onchange = () => {
+      projectId = Number(el("project").value);
+      editing = null;
+      draw();
+    };
+    for (const [id, top] of [
+      ["create", false],
+      ["top", true],
+    ])
+      click(id, async () => {
+        projectId = await change("list", { name: el("name").value, top });
+        el("name").value = "";
+        await refresh();
+      });
+    click("replay", () => {
+      view(
+        activeVideo,
+        Math.max(bounds().start, bounds().peak - 3),
+        offset !== 0 || player.src.includes("/preview/"),
+      );
+      player.play().catch(() => {});
+    });
+    click("compat", () =>
+      view(activeVideo, Math.max(bounds().start, bounds().peak - 3), true),
+    );
+    click("save", async () => {
+      if (editing) {
+        await change("trim", {
+          list_id: projectId,
+          index: editing.index,
+          revision: editing.revision,
+          ...bounds(),
+        });
+        editing.revision = proj().revision;
+      } else await change("edit", { key: selected, ...bounds() });
+      msg("已保存切点");
+    });
+    async function status(value, advance) {
+      const m = current();
+      if (!m) return;
+      const index = visible.findIndex((a) => a.key === selected),
+        next = visible[index + 1];
+      const prev = { key: m.key, status: m.status };
+      await change("edit", { key: m.key, status: value });
+      last = prev;
+      if (advance && next) select(next);
+      else {
+        draw();
+        if (advance) msg("已到队列末尾");
+      }
+    }
+    click("star", () =>
+      status(current().status === "star" ? "new" : "star", false),
+    );
+    click("next", () =>
+      status(current().status === "star" ? "star" : "seen", true),
+    );
+    click("reject", () => status("rejected", true));
+    click("confirm", () => change("edit", { key: selected, confirm: true }));
+    click("undo", async () => {
+      const prev = last;
+      await change("edit", prev);
+      last = null;
+      select(state.assets.find((m) => m.key === prev.key));
+    });
+    click("add", () =>
+      change("append", {
+        list_id: projectId,
+        revision: proj().revision,
+        key: selected,
+      }).then(() => msg("已加入剪辑单")),
+    );
+    for (const [id, op] of [
+      ["manual", "manual"],
+      ["windowBtn", "window"],
+    ])
+      click(id, async () => {
+        if (!activeVideo) throw Error("请先选择录像");
+        const key = await change(op, {
+          video_id: activeVideo,
+          title: el("caption").value,
+          ...bounds(),
+        });
+        if (key) select(state.assets.find((m) => m.key === key));
+        msg("已保存");
+      });
+    document.onkeydown = (e) => {
+      if (
+        e.target.matches("input,select,textarea") ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.altKey
+      )
+        return;
+      const k = e.key.toLowerCase(),
+        cut = { i: "start", p: "peak", o: "end" }[k],
+        action = { k: "star", x: "next", z: "undo" }[k];
+      if (cut) {
+        el(cut).value = sec(player.currentTime + offset);
+        timeline();
+      }
+      if (action && !el(action).disabled) el(action).click();
+    };
+    safe(async () => {
+      await refresh();
+      if (visible.length) select(visible[0]);
+      else if (state.videos.length) {
+        el("source").value = state.videos[0].id;
+        el("source").onchange();
+      }
+    });
+  </script>
+</html>

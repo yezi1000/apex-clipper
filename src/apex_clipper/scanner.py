@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Callable, Optional
 
+from .materials import save_analysis, scene_records, store_windows, windows_for
 from .config import AppConfig
 from .database import HighlightDatabase
 from .ffmpeg_utils import (
@@ -16,14 +19,14 @@ from .ffmpeg_utils import (
     probe_video,
 )
 from .gemini_client import GeminiVideoAnalyzer
-from .pricing import UsageAccumulator
+from .pricing import TokenUsage, UsageAccumulator
 from .prompts import (
     COARSE_SYSTEM_PROMPT,
     FINE_SYSTEM_PROMPT,
     build_coarse_user_prompt,
     build_fine_user_prompt,
 )
-from .schemas import CoarseScanResult, FineScanResult, HighlightRecord, KillEvent, parse_timestamp
+from .schemas import CoarseScanResult, FineScanResult, HighlightRecord, parse_timestamp
 
 
 @dataclass
@@ -138,12 +141,23 @@ class ApexMatchScanner:
     def _log(self, msg: str) -> None:
         self.progress_cb(msg)
 
-    def scan_video(self, video_path: Path, *, force: bool = False) -> ScanSummary:
+    def scan_video(self, video_path: Path, *, force: bool = False, stage: str = "all",
+                   window_ids: set[int] | None = None) -> ScanSummary:
         video_path = video_path.resolve()
         meta = probe_video(video_path)
         file_hash = compute_fast_file_hash(video_path)
 
-        if not force:
+        video_id = self.db.upsert_video(
+            file_path=video_path,
+            file_hash=file_hash,
+            duration_sec=meta.duration_sec,
+            width=meta.width,
+            height=meta.height,
+            fps=meta.fps,
+            rescan=force,
+        )
+
+        if stage == "all" and not force:
             existing = self.db.get_scanned_video(file_hash)
             if existing is not None:
                 self._log(
@@ -154,136 +168,161 @@ class ApexMatchScanner:
         cache_dir = self.config.resolve_path(self.config.library.cache_dir)
         video_cache = cache_dir / file_hash
         video_cache.mkdir(parents=True, exist_ok=True)
-        coarse_cache_file = video_cache / "stage1_candidates_v2.json"
-
-        video_id = self.db.upsert_video(
-            file_path=video_path,
-            file_hash=file_hash,
-            duration_sec=meta.duration_sec,
-            width=meta.width,
-            height=meta.height,
-            fps=meta.fps,
-            clear_existing_highlights=force,
+        coarse_settings = (
+            self.config.proxy.model_dump(include={
+                "coarse_height", "coarse_fps", "coarse_audio_bitrate", "chunk_duration_sec",
+                "chunk_overlap_sec", "min_audio_rms_db",
+            }),
+            self.config.gemini.model_dump(include={
+                "coarse_model", "coarse_thinking_level", "coarse_processing", "max_output_tokens",
+            }),
+            COARSE_SYSTEM_PROMPT, build_coarse_user_prompt(1.0, 0), CoarseScanResult.model_json_schema(),
         )
+        signature = hashlib.sha256(json.dumps(coarse_settings, sort_keys=True).encode()).hexdigest()[:16]
+        coarse_cache_file = video_cache / f"stage1_candidates_{signature}.json"
+
         acc = UsageAccumulator(usd_to_cny=self.config.gemini.usd_to_cny)
+
+        def record_failed(stage: str, usage: TokenUsage) -> None:
+            self.db.record_usage(video_id=video_id, video_name=video_path.name, stage=stage,
+                                 usage=usage, response_status="invalid_response")
+            acc.add(stage, usage)
 
         # ---------- Stage 1: Coarse Scan ----------
         raw_intervals: list[tuple[float, float, str, str]] = []
         chunks_count = 0
 
-        if coarse_cache_file.exists() and not force:
-            cached = json.loads(coarse_cache_file.read_text(encoding="utf-8"))
-            raw_intervals = [tuple(x) for x in cached.get("raw_intervals", [])]
-            chunks_count = int(cached.get("chunks_count", 0))
-            self._log(f"[Stage 1 命中缓存] 复用 {len(raw_intervals)} 个粗筛候选段")
-        else:
-            self._log(
-                f"[Stage 1] 正在生成带时间码的低清代理块 ({video_path.name}, {meta.duration_sec / 60:.1f} 分钟)..."
-            )
-            chunks = make_coarse_chunks(
-                video_path=video_path,
-                meta=meta,
-                cache_dir=cache_dir,
-                video_hash=file_hash,
-                chunk_duration_sec=self.config.proxy.chunk_duration_sec,
-                overlap_sec=self.config.proxy.chunk_overlap_sec,
-                target_height=self.config.proxy.coarse_height,
-                target_fps=self.config.proxy.coarse_fps,
-                audio_bitrate=self.config.proxy.coarse_audio_bitrate,
-            )
-            chunks_count = len(chunks)
-            min_rms = self.config.proxy.min_audio_rms_db
-
-            for chunk in chunks:
-                if min_rms is not None and chunk.rms_db is not None and chunk.rms_db < min_rms:
-                    self._log(
-                        f"  · 块 {chunk.index + 1}/{chunks_count} ({chunk.source_start_sec:.0f}s-{chunk.source_end_sec:.0f}s) 近乎静音 ({chunk.rms_db} dB)，已跳过"
-                    )
-                    continue
-
+        if stage != "fine":
+            if force:
+                coarse_cache_file.unlink(missing_ok=True)
+            try:
+                cached = json.loads(coarse_cache_file.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                cached = None
+            if cached is not None:
+                raw_intervals = [tuple(x) for x in cached.get("raw_intervals", [])]
+                chunks_count = int(cached.get("chunks_count", 0))
+                self._log(f"[Stage 1 命中缓存] 复用 {len(raw_intervals)} 个粗筛候选段")
+            else:
                 self._log(
-                    f"  · Gemini 粗扫块 {chunk.index + 1}/{chunks_count} "
-                    f"({chunk.source_start_sec / 60:.1f}m - {chunk.source_end_sec / 60:.1f}m)..."
+                    f"[Stage 1] 正在生成带时间码的低清代理块 ({video_path.name}, {meta.duration_sec / 60:.1f} 分钟)..."
                 )
-                coarse_res, usage = self.analyzer.analyze_video_with_usage(
-                    video_path=chunk.path,
-                    system_prompt=COARSE_SYSTEM_PROMPT,
-                    user_prompt=build_coarse_user_prompt(chunk.duration_sec, chunk.index),
-                    response_model=CoarseScanResult,
-                    model=self.config.gemini.coarse_model,
-                    thinking_level=self.config.gemini.coarse_thinking_level,
-                    processing_mode=self.config.gemini.coarse_processing,
-                    sample_fps=self.config.proxy.coarse_fps,
+                chunks = make_coarse_chunks(
+                    video_path=video_path,
+                    meta=meta,
+                    cache_dir=cache_dir,
+                    video_hash=file_hash,
+                    chunk_duration_sec=self.config.proxy.chunk_duration_sec,
+                    overlap_sec=self.config.proxy.chunk_overlap_sec,
+                    target_height=self.config.proxy.coarse_height,
+                    target_fps=self.config.proxy.coarse_fps,
+                    audio_bitrate=self.config.proxy.coarse_audio_bitrate,
                 )
-                acc.add("stage1_coarse", usage)
-                self.db.record_usage(
-                    video_id=video_id,
-                    video_name=video_path.name,
-                    stage="stage1_coarse",
-                    usage=usage,
-                )
+                chunks_count = len(chunks)
+                min_rms = self.config.proxy.min_audio_rms_db
 
-                if not coarse_res.is_gameplay:
-                    self._log(f"    -> 非游戏对局画面（大厅/加载），跳过 [{usage.short_str()}]")
-                    continue
-
-                valid_in_chunk = 0
-                for cand in coarse_res.candidates:
-                    rel_s = parse_timestamp(cand.start_time)
-                    rel_e = parse_timestamp(cand.end_time)
-                    if rel_e < rel_s:
-                        rel_s, rel_e = rel_e, rel_s
-                    # Strictly clamp to this chunk's real duration
-                    if rel_s >= chunk.duration_sec:
+                for chunk in chunks:
+                    if min_rms is not None and chunk.rms_db is not None and chunk.rms_db < min_rms:
+                        self._log(
+                            f"  · 块 {chunk.index + 1}/{chunks_count} ({chunk.source_start_sec:.0f}s-{chunk.source_end_sec:.0f}s) 近乎静音 ({chunk.rms_db} dB)，已跳过"
+                        )
                         continue
-                    rel_s = max(0.0, min(chunk.duration_sec - 1.0, rel_s))
-                    rel_e = max(rel_s + 1.0, min(chunk.duration_sec, rel_e))
 
-                    abs_start = chunk.source_start_sec + rel_s
-                    abs_end = min(meta.duration_sec, chunk.source_start_sec + rel_e)
-                    raw_intervals.append((round(abs_start, 2), round(abs_end, 2), cand.brief, cand.priority))
-                    valid_in_chunk += 1
+                    self._log(
+                        f"  · Gemini 粗扫块 {chunk.index + 1}/{chunks_count} "
+                        f"({chunk.source_start_sec / 60:.1f}m - {chunk.source_end_sec / 60:.1f}m)..."
+                    )
+                    coarse_res, usage = self.analyzer.analyze_video_with_usage(
+                        video_path=chunk.path,
+                        system_prompt=COARSE_SYSTEM_PROMPT,
+                        user_prompt=build_coarse_user_prompt(chunk.duration_sec, chunk.index),
+                        response_model=CoarseScanResult,
+                        on_invalid_usage=lambda usage: record_failed("stage1_coarse", usage),
+                        model=self.config.gemini.coarse_model,
+                        thinking_level=self.config.gemini.coarse_thinking_level,
+                        processing_mode=self.config.gemini.coarse_processing,
+                        sample_fps=self.config.proxy.coarse_fps,
+                    )
+                    acc.add("stage1_coarse", usage)
+                    self.db.record_usage(
+                        video_id=video_id,
+                        video_name=video_path.name,
+                        stage="stage1_coarse",
+                        usage=usage,
+                    )
 
-                self._log(f"    -> 发现 {valid_in_chunk} 个候选交火段 [{usage.short_str()}]")
+                    if not coarse_res.is_gameplay:
+                        self._log(f"    -> 非游戏对局画面（大厅/加载），跳过 [{usage.short_str()}]")
+                        continue
 
-            coarse_cache_file.write_text(
-                json.dumps(
-                    {"chunks_count": chunks_count, "raw_intervals": raw_intervals},
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                encoding="utf-8",
+                    valid_in_chunk = 0
+                    for cand in coarse_res.candidates:
+                        rel_s = parse_timestamp(cand.start_time)
+                        rel_e = parse_timestamp(cand.end_time)
+                        if rel_e < rel_s:
+                            rel_s, rel_e = rel_e, rel_s
+                        # Strictly clamp to this chunk's real duration
+                        if rel_s >= chunk.duration_sec:
+                            continue
+                        rel_s = max(0.0, min(chunk.duration_sec - 1.0, rel_s))
+                        rel_e = max(rel_s + 1.0, min(chunk.duration_sec, rel_e))
+
+                        abs_start = chunk.source_start_sec + rel_s
+                        abs_end = min(meta.duration_sec, chunk.source_start_sec + rel_e)
+                        raw_intervals.append((round(abs_start, 2), round(abs_end, 2), cand.brief, cand.priority))
+                        valid_in_chunk += 1
+
+                    self._log(f"    -> 发现 {valid_in_chunk} 个候选交火段 [{usage.short_str()}]")
+
+                with NamedTemporaryFile(mode="w", encoding="utf-8", dir=video_cache, delete=False) as checkpoint:
+                    json.dump({"chunks_count": chunks_count, "raw_intervals": raw_intervals}, checkpoint)
+                Path(checkpoint.name).replace(coarse_cache_file)
+
+            merged = merge_candidate_intervals(
+                raw_intervals,
+                video_duration_sec=meta.duration_sec,
+                pad_before=self.config.proxy.fine_pad_before_sec,
+                pad_after=self.config.proxy.fine_pad_after_sec,
+                merge_gap=self.config.proxy.merge_gap_sec,
             )
-
-        merged = merge_candidate_intervals(
-            raw_intervals,
-            video_duration_sec=meta.duration_sec,
-            pad_before=self.config.proxy.fine_pad_before_sec,
-            pad_after=self.config.proxy.fine_pad_after_sec,
-            merge_gap=self.config.proxy.merge_gap_sec,
-        )
-        self._log(f"[Stage 2] 合并后共 {len(merged)} 个候选团战，开始高帧率精析与打分...")
+            store_windows(self.db, video_id, merged, reset=force)
+        windows = windows_for(self.db, video_id)
+        if window_ids and not window_ids.issubset({w["id"] for w in windows}):
+            raise ValueError("区间 ID 与当前录像不符")
+        if stage == "fine" and not force and self.db.get_scanned_video(file_hash) and not any(w["pending"] for w in windows):
+            return ScanSummary(video_path, skipped=True)
+        if stage == "coarse":
+            self._log("粗扫区间：" + ", ".join(str(w["id"]) for w in windows))
+            return ScanSummary(video_path, False, chunks_count, len(windows), 0, acc.total_input_tokens,
+                               acc.total_output_tokens, acc.total_cost_usd, acc.total_cost_cny)
+        self._log(f"[Stage 2] 合并后共 {len(windows)} 个候选团战，开始高帧率精析与打分...")
 
         # ---------- Stage 2: Fine Analysis ----------
         fine_dir = video_cache / "fine_v2"
         fine_records: list[HighlightRecord] = []
 
-        for idx, interval in enumerate(merged):
+        for idx, window in enumerate(windows):
+            if window_ids and window["id"] not in window_ids:
+                continue
+            if not window["pending"] and not force:
+                continue
+            interval = MergedInterval(window["start"], window["end"], [window["hint"]])
             clip_dur = interval.end_sec - interval.start_sec
             fine_proxy_path = fine_dir / f"cand_{idx:03d}_{int(interval.start_sec)}_{int(interval.end_sec)}.mp4"
-            cut_fine_proxy(
+            fine_proxy_path = cut_fine_proxy(
                 video_path=video_path,
                 meta=meta,
                 start_sec=interval.start_sec,
                 end_sec=interval.end_sec,
                 output_path=fine_proxy_path,
+                cache=True,
                 target_height=self.config.proxy.fine_height,
                 target_fps=self.config.proxy.fine_fps,
                 audio_bitrate=self.config.proxy.fine_audio_bitrate,
             )
 
             self._log(
-                f"  · 精析候选 {idx + 1}/{len(merged)} "
+                f"  · 精析候选 {idx + 1}/{len(windows)} "
                 f"[{interval.start_sec:.1f}s - {interval.end_sec:.1f}s] ({interval.hint or '团战'})..."
             )
             fine_res, usage = self.analyzer.analyze_video_with_usage(
@@ -291,6 +330,7 @@ class ApexMatchScanner:
                 system_prompt=FINE_SYSTEM_PROMPT,
                 user_prompt=build_fine_user_prompt(clip_dur, interval.hint),
                 response_model=FineScanResult,
+                on_invalid_usage=lambda usage: record_failed("stage2_fine", usage),
                 model=self.config.gemini.fine_model,
                 thinking_level=self.config.gemini.fine_thinking_level,
                 processing_mode="static",
@@ -305,67 +345,20 @@ class ApexMatchScanner:
             )
             self._log(f"    -> 完成精析 [{usage.short_str()}]")
 
-            for hl in fine_res.highlights:
-                if not hl.is_valid_highlight:
-                    continue
-                if hl.score < self.config.library.min_score_to_keep:
-                    continue
+            if compute_fast_file_hash(video_path) != file_hash:
+                raise RuntimeError(f"扫描期间录像发生变化: {video_path}")
+            save_analysis(self.db, video_id, interval.start_sec, interval.end_sec, fine_res, interval.hint,
+                          window_id=window["id"])
 
-                raw_s = parse_timestamp(hl.clip_start)
-                raw_e = parse_timestamp(hl.clip_end)
-                raw_p = parse_timestamp(hl.peak_moment)
-                if raw_e < raw_s:
-                    raw_s, raw_e = raw_e, raw_s
-
-                rel_start = max(0.0, min(clip_dur - 0.5, raw_s))
-                rel_end = max(rel_start + 1.0, min(clip_dur, raw_e))
-                rel_peak = max(rel_start, min(rel_end, raw_p))
-
-                abs_start = max(0.0, min(meta.duration_sec - 0.5, interval.start_sec + rel_start))
-                abs_end = max(abs_start + 1.0, min(meta.duration_sec, interval.start_sec + rel_end))
-                abs_peak = max(abs_start, min(abs_end, interval.start_sec + rel_peak))
-
-                abs_kills: list[KillEvent] = []
-                for k in hl.kills:
-                    k_rel = parse_timestamp(k.time)
-                    kt = max(abs_start, min(abs_end, interval.start_sec + k_rel))
-                    abs_kills.append(
-                        KillEvent(
-                            time_sec=round(kt, 2),
-                            event_type=k.event_type,
-                            is_headshot=k.is_headshot,
-                            is_one_clip=k.is_one_clip,
-                            weapon=k.weapon,
-                            note=k.note,
-                        )
-                    )
-
-                fine_records.append(
-                    HighlightRecord(
-                        source_video=str(video_path),
-                        video_name=video_path.name,
-                        start_sec=round(abs_start, 2),
-                        end_sec=round(abs_end, 2),
-                        peak_moment_sec=round(abs_peak, 2),
-                        duration_sec=round(abs_end - abs_start, 2),
-                        score=round(hl.score, 2),
-                        category=hl.category,
-                        knock_count=hl.knock_count,
-                        headshot_count=hl.headshot_count,
-                        is_squad_wipe=hl.is_squad_wipe,
-                        is_clutch=hl.is_clutch,
-                        is_shield_swap=hl.is_shield_swap,
-                        has_movement_tech=hl.has_movement_tech,
-                        legend=hl.legend,
-                        weapons=hl.weapons,
-                        tags=hl.tags,
-                        hook_caption=hl.hook_caption,
-                        reason=hl.reason,
-                        kills=abs_kills,
-                    )
-                )
-
-        saved = self.db.add_highlights(video_id, fine_records)
+        windows = windows_for(self.db, video_id)
+        saved = []
+        if not any(w["pending"] for w in windows):
+            for window in windows:
+                result = FineScanResult.model_validate_json(window["result"])
+                for valid, record in scene_records(video_path, window["start"], window["end"], result):
+                    if valid and record.score >= self.config.library.min_score_to_keep:
+                        fine_records.append(record)
+            saved = self.db.add_highlights(video_id, fine_records, replace=True)
         self._log(
             f"[完成] {video_path.name} 共入库 {len(saved)} 条高质量高光片段 | "
             f"本次消耗: in={acc.total_input_tokens / 1000:.1f}K, out+think={acc.total_output_tokens / 1000:.1f}K, "
@@ -375,7 +368,7 @@ class ApexMatchScanner:
             video_path=video_path,
             skipped=False,
             coarse_chunks=chunks_count,
-            candidate_intervals=len(merged),
+            candidate_intervals=len(windows),
             saved_highlights=len(saved),
             input_tokens=acc.total_input_tokens,
             output_tokens=acc.total_output_tokens,

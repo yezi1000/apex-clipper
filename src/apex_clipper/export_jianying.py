@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import shutil
+from tempfile import TemporaryDirectory
+from uuid import uuid4
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
@@ -42,7 +45,7 @@ def export_jianying_draft(
     aspect: str = "16:9",
     fps: Optional[int] = None,
     add_captions: bool = True,
-    allow_replace: bool = True,
+    allow_replace: bool = False,
     progress_cb: Optional[Callable[[str], None]] = None,
 ) -> Path:
     """
@@ -57,6 +60,38 @@ def export_jianying_draft(
     root.mkdir(parents=True, exist_ok=True)
 
     name = draft_name or f"Apex集锦_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    if not name.strip() or Path(name).name != name or name.endswith((".", " ")):
+        raise ValueError("草稿名必须是单个文件夹名称")
+    target = root / name
+    if target.is_symlink() or (target.exists() and not target.is_dir()):
+        raise ValueError(f"草稿目标不是普通目录: {target}")
+    if target.exists() and not allow_replace:
+        raise FileExistsError(f"草稿已存在: {target}。请换名或显式使用 --overwrite")
+    if target.exists() and not (target / "draft_content.json").is_file():
+        raise ValueError(f"同名目录缺少 draft_content.json，无法覆盖: {target}")
+    with TemporaryDirectory(dir=root, prefix=".apex-build-") as staging:
+        staged = _build_draft(planned_clips, config, Path(staging), name, bgm_path, bgm_start_sec,
+                              aspect, fps, add_captions, log)
+        backup = root / f".apex-backup-{uuid4().hex}"
+        if allow_replace and target.exists():
+            target.rename(backup)
+        try:
+            staged.rename(target)
+        except OSError:
+            if backup.exists() and not target.exists():
+                backup.rename(target)
+            raise
+        if backup.exists():
+            shutil.rmtree(backup)
+    log(f"剪映草稿已生成: {target}")
+    return target
+
+
+def _build_draft(
+    planned_clips: list[PlannedClip], config: AppConfig, root: Path, name: str,
+    bgm_path: Optional[str | Path], bgm_start_sec: float, aspect: str,
+    fps: Optional[int], add_captions: bool, log: Callable[[str], None],
+) -> Path:
     target_fps = fps or config.export.default_fps
     width, height = (1080, 1920) if aspect == "9:16" else (1920, 1080)
 
@@ -67,7 +102,6 @@ def export_jianying_draft(
         height=height,
         fps=target_fps,
         maintrack_adsorb=True,
-        allow_replace=allow_replace,
     )
 
     video_track = script.append_track(TrackSpec(TrackType.video, "apex_main"))
@@ -193,6 +227,4 @@ def export_jianying_draft(
             seg_idx += 1
 
     script.save()
-    draft_dir = root / name
-    log(f"剪映草稿已生成: {draft_dir}")
-    return draft_dir
+    return root / name

@@ -90,7 +90,7 @@ class ProxyConfig(BaseModel):
     fine_pad_after_sec: float = 4.0
     merge_gap_sec: float = 10.0
 
-    min_audio_rms_db: Optional[float] = -55.0
+    min_audio_rms_db: Optional[float] = None
 
 
 class LibraryConfig(BaseModel):

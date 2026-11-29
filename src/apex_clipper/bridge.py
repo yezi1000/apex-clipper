@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
+from .materials import save_analysis, scene_records, store_windows, windows_for
 from .config import AppConfig
 from .database import HighlightDatabase
 from .ffmpeg_utils import (
@@ -26,7 +27,6 @@ from .schemas import (
     CoarseScanResult,
     FineScanResult,
     HighlightRecord,
-    KillEvent,
     inlined_json_schema,
     parse_timestamp,
 )
@@ -73,6 +73,8 @@ def prepare_coarse_batch(
         meta = probe_video(vp)
         file_hash = compute_fast_file_hash(vp)
 
+        db.upsert_video(file_path=vp, file_hash=file_hash, duration_sec=meta.duration_sec,
+                        width=meta.width, height=meta.height, fps=meta.fps, rescan=force)
         if not force and db.get_scanned_video(file_hash) is not None:
             log(f"[跳过] 已扫描过 {vp.name}（使用 --force 可重扫）")
             skipped_videos.append(str(vp))
@@ -159,10 +161,13 @@ def prepare_fine_batch(
     target_fps = float(fine_fps) if fine_fps is not None else config.proxy.fine_fps
 
     video_entries: list[dict[str, Any]] = []
+    db = HighlightDatabase(config.resolve_path(config.library.db_path))
     for v_entry in data.get("videos", []):
         vp = Path(v_entry["source_video"]).resolve()
         meta = probe_video(vp)
-        file_hash = v_entry.get("file_hash") or compute_fast_file_hash(vp)
+        file_hash = compute_fast_file_hash(vp)
+        if v_entry.get("file_hash", file_hash) != file_hash:
+            raise ValueError(f"录像指纹与清单不符，请重新生成代理: {vp}")
 
         raw_intervals: list[tuple[float, float, str, str]] = []
         for ch_res in v_entry.get("chunks", []):
@@ -199,17 +204,21 @@ def prepare_fine_batch(
         )
         log(f"[Prepare Stage 2] {vp.name}: 合并得到 {len(merged)} 个候选团战，正在切出 {target_fps}fps 精析代理...")
 
+        video_id = db.upsert_video(file_path=vp, file_hash=file_hash, duration_sec=meta.duration_sec,
+                                   width=meta.width,height=meta.height,fps=meta.fps)
+        store_windows(db, video_id, merged, reset=True)
         fine_dir = cache_dir / file_hash / "fine_v2"
         interval_items: list[dict[str, Any]] = []
         for idx, iv in enumerate(merged):
             clip_dur = iv.end_sec - iv.start_sec
             proxy_path = fine_dir / f"cand_{idx:03d}_{int(iv.start_sec)}_{int(iv.end_sec)}.mp4"
-            cut_fine_proxy(
+            proxy_path = cut_fine_proxy(
                 video_path=vp,
                 meta=meta,
                 start_sec=iv.start_sec,
                 end_sec=iv.end_sec,
                 output_path=proxy_path,
+                cache=True,
                 target_height=config.proxy.fine_height,
                 target_fps=target_fps,
                 audio_bitrate=config.proxy.fine_audio_bitrate,
@@ -282,7 +291,9 @@ def import_fine_results(
     for v_entry in data.get("videos", []):
         vp = Path(v_entry["source_video"]).resolve()
         meta = probe_video(vp)
-        file_hash = v_entry.get("file_hash") or compute_fast_file_hash(vp)
+        file_hash = compute_fast_file_hash(vp)
+        if v_entry.get("file_hash", file_hash) != file_hash:
+            raise ValueError(f"录像指纹与清单不符，请重新生成代理: {vp}")
 
         video_id = db.upsert_video(
             file_path=vp,
@@ -291,75 +302,40 @@ def import_fine_results(
             width=meta.width,
             height=meta.height,
             fps=meta.fps,
-            clear_existing_highlights=force,
+            rescan=force,
         )
 
         fine_records: list[HighlightRecord] = []
         for iv in v_entry.get("intervals", []):
             iv_start = float(iv.get("start_sec", 0.0))
             iv_end = float(iv.get("end_sec", meta.duration_sec))
-            clip_dur = max(0.5, iv_end - iv_start)
+            if not 0 <= iv_start < iv_end <= meta.duration_sec + 0.01:
+                raise ValueError("精析区间超出原片")
+            iv_end = min(meta.duration_sec, iv_end)
+            parsed = FineScanResult.model_validate(iv)
+            save_analysis(db, video_id, iv_start, iv_end, parsed)
+            for valid, record in scene_records(vp, iv_start, iv_end, parsed):
+                if valid and record.score >= score_cutoff:
+                    fine_records.append(record)
 
-            parsed = FineScanResult.model_validate({"highlights": iv.get("highlights", [])})
-            for hl in parsed.highlights:
-                if not hl.is_valid_highlight or hl.score < score_cutoff:
-                    continue
-
-                raw_s = parse_timestamp(hl.clip_start)
-                raw_e = parse_timestamp(hl.clip_end)
-                raw_p = parse_timestamp(hl.peak_moment)
-                if raw_e < raw_s:
-                    raw_s, raw_e = raw_e, raw_s
-
-                rel_start = max(0.0, min(clip_dur - 0.5, raw_s))
-                rel_end = max(rel_start + 1.0, min(clip_dur, raw_e))
-                rel_peak = max(rel_start, min(rel_end, raw_p))
-
-                abs_start = max(0.0, min(meta.duration_sec - 0.5, iv_start + rel_start))
-                abs_end = max(abs_start + 1.0, min(meta.duration_sec, iv_start + rel_end))
-                abs_peak = max(abs_start, min(abs_end, iv_start + rel_peak))
-
-                abs_kills: list[KillEvent] = []
-                for k in hl.kills:
-                    k_rel = parse_timestamp(k.time)
-                    kt = max(abs_start, min(abs_end, iv_start + k_rel))
-                    abs_kills.append(
-                        KillEvent(
-                            time_sec=round(kt, 2),
-                            event_type=k.event_type,
-                            is_headshot=k.is_headshot,
-                            is_one_clip=k.is_one_clip,
-                            weapon=k.weapon,
-                            note=k.note,
-                        )
-                    )
-
-                fine_records.append(
-                    HighlightRecord(
-                        source_video=str(vp),
-                        video_name=vp.name,
-                        start_sec=round(abs_start, 2),
-                        end_sec=round(abs_end, 2),
-                        peak_moment_sec=round(abs_peak, 2),
-                        duration_sec=round(abs_end - abs_start, 2),
-                        score=round(hl.score, 2),
-                        category=hl.category,
-                        knock_count=hl.knock_count,
-                        headshot_count=hl.headshot_count,
-                        is_squad_wipe=hl.is_squad_wipe,
-                        is_clutch=hl.is_clutch,
-                        is_shield_swap=hl.is_shield_swap,
-                        has_movement_tech=hl.has_movement_tech,
-                        legend=hl.legend,
-                        weapons=hl.weapons,
-                        tags=hl.tags,
-                        hook_caption=hl.hook_caption,
-                        reason=hl.reason,
-                        kills=abs_kills,
-                    )
-                )
-
-        saved = db.add_highlights(video_id, fine_records)
+        with db._connect() as conn:
+            has_windows = conn.execute("SELECT 1 FROM coarse_runs WHERE video_id=?", (video_id,)).fetchone()
+        all_windows = windows_for(db, video_id) if has_windows else []
+        if any(w["pending"] for w in all_windows):
+            videos_processed += 1
+            log(f"[部分完成] {vp.name}：本次分析已可在审片台使用，其余区间仍待精析。")
+            continue
+        imported_ranges = {(round(float(iv.get("start_sec",0)),3), round(float(iv.get("end_sec",meta.duration_sec)),3))
+                           for iv in v_entry.get("intervals",[])}
+        batch_keys = {(r.start_sec,r.end_sec,r.peak_moment_sec) for r in fine_records}
+        for w in all_windows:
+            if (w["start"],w["end"]) in imported_ranges:
+                continue
+            for valid, record in scene_records(vp,w["start"],w["end"],FineScanResult.model_validate_json(w["result"])):
+                if valid and record.score >= score_cutoff:
+                    fine_records.append(record)
+        saved = [r for r in db.add_highlights(video_id, fine_records, replace=force)
+                 if (r.start_sec,r.end_sec,r.peak_moment_sec) in batch_keys]
         total_saved += len(saved)
         saved_ids.extend([r.id for r in saved if r.id is not None])
         videos_processed += 1

@@ -170,7 +170,16 @@ class FineHighlight(BaseModel):
     kills: list[FineKillEvent] = Field(default_factory=list, description="Ordered list of key kill/knock/fail timestamps within this clip.")
 
 
+class ObservedKill(FineKillEvent):
+    event_type: Literal["knock", "elimination"]
+    attribution: Literal["player", "uncertain"] = "uncertain"
+
+
 class FineScanResult(BaseModel):
+    events: Optional[list[ObservedKill]] = Field(default=None, description=(
+        "All player or uncertain knocks/standalone eliminations, even without a highlight. "
+        "Include each downed opponent once. Exclude confirmed teammates' kills and subsequent thirsts."
+    ))
     highlights: list[FineHighlight] = Field(
         default_factory=list,
         description="Usually 0 or 1 highlight per candidate fight, or 2-3 if multiple distinct highlights occurred in the window.",

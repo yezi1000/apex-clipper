@@ -52,6 +52,28 @@ flowchart TD
 
 ---
 
+## 批量分析、审片与跨局剪辑
+
+本地审片台使用同一个 SQLite 库。一次分析可用于多份剪辑单。
+已识别的逐杀事件、归属待确认的事件和整波建议都可审核。评分用于推荐与传统自动导出。
+
+```powershell
+# 可传多个文件或目录。分开执行时，粗扫会显示区间 ID
+apex-clipper scan "D:/Apex/第一局.mp4" "D:/Apex/第二局.mp4" --stage coarse
+apex-clipper review
+# 也可以另开终端，在原配置目录执行。--windows 使用审片台显示的区间 ID
+apex-clipper scan "D:/Apex/第一局.mp4" --stage fine --windows 1,3
+apex-clipper scan "D:/Apex" --stage fine
+```
+
+- **素材库**支持逐杀、整波、手动素材和跨录像搜索。普通击倒可以入选；归属不清的淘汰单列待确认。旧库首次打开时从已有高光及击倒记录生成列表。历史漏检需要补标或重扫。
+- **原片审片**从爆点前约 3 秒定位。用 I / P / O 将当前播放位置设为入点、爆点、出点，点击“保存切点”。K 收藏，X 看下一条，Z 撤销上一次审核。浏览器无法解码原片时使用“兼容预览”转码附近 30 秒；上方切点以原片秒数为准。
+- 纯手动剪辑可以用 `apex-clipper review "D:/Apex/第一局.mp4"` 登记原片，无需模型调用。
+- **补片**时先选录像，设好时间后保存手动素材，或加入待精析区间。单个粗扫区间可稍后用 `--stage fine --windows ID` 分析。桥接模式继续支持 prepare-coarse、prepare-fine 与 import-highlights。
+- **剪辑单**可新建空单，也可从推荐前 12 条开始。用“加入当前剪辑单”跨局选片，箭头调整顺序。点击单内条目后保存切点，只影响这一份剪辑单。素材重扫后，唯一匹配的编辑自动恢复，有歧义的编辑留在“待确认”供人工关联。
+- **导出**使用剪辑单面板中的命令。如 `apex-clipper export-mp4 --cut-list 1 --bgm music.mp3` 或 `apex-clipper export-jy --cut-list 1`。导出按快照中的顺序、入点、爆点、出点执行。添加 BGM 后保留人工边界，重新导出无需重新识别。
+- `scan --stage all`（默认）连续运行两阶段。审片前无需切出归档短片。精析结果逐区间保存；默认续跑跳过已完成区间，使用 `--force` 可重新分析。仅完成部分区间时，已分析的素材可在审片台使用，传统高光库在该局所有区间完成后更新。
+
 ## 两种扫描模式与预设对比（自由选择）
 
 你可以随时在 [config.example.yaml](config.example.yaml) 或命令行参数中切换模式、模型、帧率、思考深度与计费层（运行 `apex-clipper presets` 可随时查看）：
@@ -122,7 +144,7 @@ apex-clipper scan "/path/to/match.mp4" --preset quality --archive
 # 极致省钱大批量扫库（全程 Flash-Lite + Flex 半价）
 apex-clipper scan "/path/to/ApexVideos" --preset budget --archive
 
-# 完全自定义组合（如启用 Agentic 粗扫、指定帧率、思考深度与入库门槛）
+# 完全自定义组合（如启用 Agentic 粗扫、指定帧率、思考深度与推荐门槛）
 apex-clipper scan "/path/to/match.mp4" \
   --service-tier flex \
   --coarse-model gemini-3.5-flash-lite \
@@ -132,6 +154,8 @@ apex-clipper scan "/path/to/match.mp4" \
   --min-score 6.5 \
   --archive
 ```
+
+重扫过程中会保留上一版高光，整局分析成功后再统一替换。扫描中断后可重新运行原命令；已完成的粗扫结果和匹配当前编码设置的代理可复用。升级旧库时，已有高光的录像保留完成状态，零高光的旧记录将在下次扫描时重新确认一次。录屏软件覆盖同一路径时，旧指纹的记录会保留在数据库中，并从可用素材列表移出；重新扫描原文件可恢复关联。
 
 已扫描过的录像会自动记录文件指纹，重复扫描整个文件夹时自动跳过（加 `--force` 可重扫）；每次扫描都会实时打印并累计保存精确 Token 与美元/人民币花费。
 
@@ -157,7 +181,11 @@ apex-clipper import-highlights fine_results.json --archive                # 3. �
 
 ---
 
+Antigravity 的自动导出仅使用本批入库且达到导出评分的高光，最多 12 条。本批没有合格片段时会跳过导出。
+
 ### 3. 检索素材库、打开看板与双模式导出
+
+同名剪映草稿默认保留。需要替换时，使用 `export-jy --name "草稿名" --overwrite`，新草稿成功生成后才会替换旧稿。
 
 无论走模式 A 还是模式 B，所有高光都会统一沉淀在 `data/highlights.db` 中，后续全流程完全通用：
 

@@ -6,7 +6,7 @@ import json
 import re
 import time
 from pathlib import Path
-from typing import Any, Optional, Type, TypeVar
+from typing import Any, Callable, Optional, Type, TypeVar
 
 from google import genai
 from pydantic import BaseModel
@@ -92,6 +92,7 @@ class GeminiVideoAnalyzer:
         processing_mode: str = "static",
         sample_fps: Optional[float] = None,
         service_tier: Optional[str] = None,
+        on_invalid_usage: Optional[Callable[[TokenUsage], None]] = None,
     ) -> tuple[T, TokenUsage]:
         """Upload a video clip and return (validated Pydantic result, exact TokenUsage)."""
         last_err: Optional[Exception] = None
@@ -100,6 +101,7 @@ class GeminiVideoAnalyzer:
 
         for attempt in range(1, max_retries + 1):
             uploaded = None
+            usage = None
             try:
                 uploaded = self._upload_and_wait(video_path)
 
@@ -147,10 +149,6 @@ class GeminiVideoAnalyzer:
                     while getattr(interaction, "status", None) in {"in_progress", "queued"}:
                         time.sleep(4.0)
                         interaction = self.client.interactions.get(interaction.id)
-                    status = getattr(interaction, "status", "completed")
-                    if status != "completed":
-                        err = getattr(interaction, "error", None)
-                        raise RuntimeError(f"Gemini 后台分析未完成 (status={status}, error={err})")
 
                 usage = TokenUsage.from_interaction_usage(
                     model,
@@ -158,6 +156,11 @@ class GeminiVideoAnalyzer:
                     service_tier=tier,
                     usd_to_cny=self.config.gemini.usd_to_cny,
                 )
+
+                status = getattr(interaction, "status", "completed")
+                if use_background and status != "completed":
+                    err = getattr(interaction, "error", None)
+                    raise RuntimeError(f"Gemini 后台分析未完成 (status={status}, error={err})")
 
                 raw_text = _extract_output_text(interaction)
                 if not raw_text.strip():
@@ -176,6 +179,8 @@ class GeminiVideoAnalyzer:
                         raise
                 return parsed, usage
             except Exception as exc:
+                if usage is not None and on_invalid_usage is not None and getattr(interaction, "usage", None) is not None:
+                    on_invalid_usage(usage)
                 last_err = exc
                 if attempt < max_retries:
                     time.sleep(min(20.0, 2.0 ** attempt))
