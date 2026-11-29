@@ -1263,6 +1263,51 @@
 
     // ---------- In-player Annotation Panel (TODO #4) ----------
 
+    function inferCandidateModelSpec(m) {
+      if (!m) return { multi: false, attr: "player", eventType: "knock", weapon: "" };
+      const attr = m.uncertain ? "uncertain" : "player";
+      if (m.kind === "kill") {
+        const evType =
+          m.event_type === "elimination" || m.event_type === "knock"
+            ? m.event_type
+            : m.record?.knock_count > 0
+              ? "knock"
+              : "elimination";
+        return {
+          multi: false,
+          attr,
+          eventType: evType,
+          weapon: m.record?.weapons?.[0] || "",
+        };
+      }
+      const kills = (m.record?.kills || []).filter(
+        (k) => k.event_type === "knock" || k.event_type === "elimination",
+      );
+      if (kills.length === 1) {
+        return {
+          multi: false,
+          attr,
+          eventType: kills[0].event_type,
+          weapon: kills[0].weapon || m.record?.weapons?.[0] || "",
+        };
+      }
+      if (kills.length > 1) {
+        return {
+          multi: true,
+          attr,
+          events: kills,
+          eventType: kills[0].event_type,
+          weapon: kills[0].weapon || m.record?.weapons?.[0] || "",
+        };
+      }
+      return {
+        multi: false,
+        attr,
+        eventType: m.record?.knock_count > 0 ? "knock" : "none",
+        weapon: m.record?.weapons?.[0] || "",
+      };
+    }
+
     function openAnnotatePanel(existingAnn = null) {
       if (!activeVideo) throw Error("请先选择录像");
       player.pause();
@@ -1327,24 +1372,68 @@
         el("annUndo").hidden = true;
 
         if (onCandidate) {
+          const spec = inferCandidateModelSpec(m);
+          const inheritedEv =
+            spec.eventType === "elimination" || spec.eventType === "knock"
+              ? spec.eventType
+              : "knock";
           el("annCaseType").value = "teammate_kill";
           el("annAttr").value = "teammate";
-          el("annEvent").value = "knock";
+          el("annEvent").value = inheritedEv;
           el("annQuick").append(
             btn(
               "这次是队友击倒",
-              () => quickSaveAnnotation("teammate_kill", "teammate", "knock", false),
+              () => quickSaveAnnotation("teammate_kill", "teammate", inheritedEv, false),
               "accent",
             ),
             btn("非击杀误报", () =>
               quickSaveAnnotation("false_positive", "none", "none", false),
             ),
             btn("规则误删(应归玩家)", () =>
-              quickSaveAnnotation("rule_over_rejected", "player", "knock", false),
+              quickSaveAnnotation("rule_over_rejected", "player", inheritedEv, false),
             ),
-            btn("确认模型正确", () =>
-              quickSaveAnnotation("confirm_correct", "player", "knock", false),
-            ),
+            btn("确认模型正确", async () => {
+              if (spec.multi) {
+                el("annCaseType").value = "confirm_correct";
+                el("annAttr").value = spec.attr;
+                el("annEvent").value = spec.eventType;
+                if (spec.weapon) el("annWeapon").value = spec.weapon;
+                const picker = node("select", "");
+                options(
+                  picker,
+                  spec.events.map((ev, idx) => [
+                    String(idx),
+                    sec(ev.time_sec) +
+                      "s · " +
+                      (ev.event_type === "elimination" ? "直接淘汰" : "击倒") +
+                      (ev.weapon ? " · " + ev.weapon : ""),
+                  ]),
+                  "0",
+                );
+                const applyPicked = () => {
+                  const chosen = spec.events[Number(picker.value)];
+                  if (!chosen) return;
+                  el("annEvent").value = chosen.event_type;
+                  el("annPeak").value = sec(chosen.time_sec);
+                  if (chosen.weapon) el("annWeapon").value = chosen.weapon;
+                };
+                picker.onchange = applyPicked;
+                applyPicked();
+                el("annQuick").replaceChildren(
+                  node("small", "该候选含多个事件，请先选择要确认的事件再点「保存标注」："),
+                  picker,
+                );
+                msg("该候选包含多个事件，请在面板中选择目标事件后点击「保存标注」");
+                return;
+              }
+              if (spec.weapon) el("annWeapon").value = spec.weapon;
+              await quickSaveAnnotation(
+                "confirm_correct",
+                spec.attr,
+                spec.eventType,
+                false,
+              );
+            }),
             btn("在此处标漏检·玩家击倒", () => {
               el("annCaseType").value = "missed_player_kill";
               el("annAttr").value = "player";

@@ -88,6 +88,7 @@ def _row_to_annotation(row, *, include_raw: bool = False) -> dict[str, Any]:
         "window_id": int(row["window_id"]) if row["window_id"] is not None else None,
         "window_start_sec": row["window_start_sec"],
         "window_end_sec": row["window_end_sec"],
+        "window_hint": str(row["window_hint"] or "") if "window_hint" in row.keys() else "",
         "source_time_sec": float(row["source_time_sec"]),
         "start_sec": float(row["start_sec"]),
         "peak_sec": float(row["peak_sec"]),
@@ -647,6 +648,7 @@ class ReviewLibrary:
                     model_judgment = {
                         "asset_key": asset["key"],
                         "kind": asset["kind"],
+                        "event_type": asset.get("event_type", ""),
                         "start_sec": rec["start_sec"],
                         "peak_moment_sec": rec["peak_moment_sec"],
                         "end_sec": rec["end_sec"],
@@ -685,6 +687,7 @@ class ReviewLibrary:
             window_id = None
             win_start = None
             win_end = None
+            win_hint = ""
             model = ""
             prompt_ver = ""
             schema_ver = ""
@@ -694,6 +697,7 @@ class ReviewLibrary:
                 window_id = int(window_row["id"])
                 win_start = float(window_row["start"])
                 win_end = float(window_row["end"])
+                win_hint = str(window_row["hint"] or "")
                 raw_model_output_json = window_row["raw_result"] or window_row["result"]
                 rule_output_json = window_row["rule_result"]
                 model = str(window_row["model"] or "")
@@ -705,7 +709,7 @@ class ReviewLibrary:
                 """
                 INSERT INTO review_annotations(
                     video_id, video_hash, video_name, source_video, asset_key,
-                    window_id, window_start_sec, window_end_sec,
+                    window_id, window_start_sec, window_end_sec, window_hint,
                     source_time_sec, start_sec, peak_sec, end_sec,
                     case_type, is_missed, expected_attribution, expected_event_type,
                     expected_weapon, note, active,
@@ -714,7 +718,7 @@ class ReviewLibrary:
                     revision, created_at, updated_at
                 ) VALUES (
                     ?,?,?,?,?,
-                    ?,?,?,
+                    ?,?,?,?,
                     ?,?,?,?,
                     ?,?,?,?,
                     ?,?,1,
@@ -732,6 +736,7 @@ class ReviewLibrary:
                     window_id,
                     win_start,
                     win_end,
+                    win_hint,
                     round(source_time, 3),
                     round(bounds["start_sec"], 3),
                     round(bounds["peak_moment_sec"], 3),

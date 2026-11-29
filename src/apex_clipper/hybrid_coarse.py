@@ -7,13 +7,25 @@ from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import subprocess
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import numpy as np
 from scipy import signal
 
-from .ffmpeg_utils import VideoMetadata, decode_audio_mono_pcm, ensure_ffmpeg_available, probe_video
+from .attribution import evaluate_fine_result
+from .config import AppConfig
+from .ffmpeg_utils import (
+    VideoMetadata,
+    compute_fast_file_hash,
+    cut_fine_proxy,
+    decode_audio_mono_pcm,
+    ensure_ffmpeg_available,
+    probe_video,
+)
+from .gemini_client import GeminiVideoAnalyzer
+from .prompts import FINE_SYSTEM_PROMPT, build_fine_user_prompt
 from .scanner import MergedInterval, merge_candidate_intervals
+from .schemas import FineScanResult
 
 
 @dataclass
@@ -245,6 +257,9 @@ def evaluate_strategy_metrics(
     predicted_events_by_video: dict[str, list[dict[str, Any]]],
     video_durations_sec: dict[str, float],
     uploaded_bytes_total: int,
+    upload_source: str = "measured",
+    measured_upload_bytes: Optional[int] = None,
+    estimated_upload_bytes: Optional[int] = None,
     time_tolerance_sec: float = 2.5,
     review_sec_per_candidate: float = 4.0,
     review_sec_per_uncertain: float = 9.0,
@@ -253,7 +268,7 @@ def evaluate_strategy_metrics(
     Evaluate one coarse-to-fine strategy on annotated benchmark videos across:
     - normal single-kill recall
     - teammate knock misattribution rate
-    - upload traffic (MB per hour of VOD)
+    - upload traffic (MB per hour of VOD, explicitly tagged measured vs estimated)
     - estimated human review time per match (minutes)
     - scenario coverage breakdown (quiet_single_kill / finish / teammate_steal / no_kill_movement)
     """
@@ -291,7 +306,13 @@ def evaluate_strategy_metrics(
             if has_player_pred or (scenario == "no_kill_movement" and covered):
                 single_kill_found += 1
                 sc["passed"] += 1
-        elif exp_attr in {"teammate", "none"}:
+        elif exp_attr == "none":
+            teammate_total += 1
+            if preds:
+                teammate_misattributed += 1
+            else:
+                sc["passed"] += 1
+        elif exp_attr == "teammate":
             teammate_total += 1
             if has_player_pred:
                 teammate_misattributed += 1
@@ -322,9 +343,78 @@ def evaluate_strategy_metrics(
         "teammate_misattribution_rate": (
             round(teammate_misattributed / teammate_total, 4) if teammate_total else 0.0
         ),
+        "upload_source": upload_source,
         "uploaded_mb": round(uploaded_bytes_total / (1024 * 1024), 3),
+        "measured_upload_mb": (
+            round(measured_upload_bytes / (1024 * 1024), 3) if measured_upload_bytes is not None else None
+        ),
+        "estimated_upload_mb": (
+            round(estimated_upload_bytes / (1024 * 1024), 3) if estimated_upload_bytes is not None else None
+        ),
         "upload_mb_per_hour": round((uploaded_bytes_total / (1024 * 1024)) / total_vod_hours, 2),
         "est_review_minutes_per_match": round((est_review_sec / 60.0) / match_count, 2),
+        "by_scenario": scenarios,
+    }
+
+
+def evaluate_window_coverage(
+    *,
+    strategy_name: str,
+    ground_truth_cases: list[dict[str, Any]],
+    candidate_windows_by_video: dict[str, list[tuple[float, float]]],
+    video_durations_sec: dict[str, float],
+    uploaded_bytes_total: int,
+    upload_source: str,
+    measured_upload_bytes: Optional[int] = None,
+    estimated_upload_bytes: Optional[int] = None,
+) -> dict[str, Any]:
+    """Offline stage-1 evaluation: compares annotated-point window coverage without faking fine-stage recall."""
+    total_vod_hours = max(1e-6, sum(video_durations_sec.values()) / 3600.0)
+    match_count = max(1, len(video_durations_sec))
+    player_total = 0
+    player_covered = 0
+    covered_case_ids: list[Any] = []
+    scenarios: dict[str, dict[str, int]] = {}
+
+    for idx, gt in enumerate(ground_truth_cases):
+        v_key = str(gt["video_hash"])
+        peak = float(gt["peak_sec"])
+        scenario = str(gt.get("scenario") or gt.get("case_type") or "other")
+        exp_attr = str(gt.get("expected_attribution") or "").lower()
+        sc = scenarios.setdefault(scenario, {"total": 0, "window_covered": 0})
+        sc["total"] += 1
+
+        wins = candidate_windows_by_video.get(v_key, [])
+        covered = any(a - 0.5 <= peak <= b + 0.5 for a, b in wins)
+        if covered:
+            sc["window_covered"] += 1
+            covered_case_ids.append(gt.get("case_id", idx))
+        if exp_attr == "player":
+            player_total += 1
+            if covered:
+                player_covered += 1
+
+    total_windows = sum(len(ws) for ws in candidate_windows_by_video.values())
+    window_sec_total = sum(b - a for ws in candidate_windows_by_video.values() for a, b in ws)
+    return {
+        "strategy": strategy_name,
+        "matches": len(video_durations_sec),
+        "total_vod_minutes": round(sum(video_durations_sec.values()) / 60.0, 2),
+        "candidate_windows": total_windows,
+        "window_minutes_per_match": round((window_sec_total / 60.0) / match_count, 2),
+        "player_event_total": player_total,
+        "player_event_window_covered": player_covered,
+        "window_coverage_rate": round(player_covered / player_total, 4) if player_total else 1.0,
+        "covered_case_ids": covered_case_ids,
+        "upload_source": upload_source,
+        "uploaded_mb": round(uploaded_bytes_total / (1024 * 1024), 3),
+        "measured_upload_mb": (
+            round(measured_upload_bytes / (1024 * 1024), 3) if measured_upload_bytes is not None else None
+        ),
+        "estimated_upload_mb": (
+            round(estimated_upload_bytes / (1024 * 1024), 3) if estimated_upload_bytes is not None else None
+        ),
+        "upload_mb_per_hour": round((uploaded_bytes_total / (1024 * 1024)) / total_vod_hours, 2),
         "by_scenario": scenarios,
     }
 
@@ -333,7 +423,7 @@ def compare_coarse_strategies(
     cloud_metrics: dict[str, Any],
     hybrid_metrics: dict[str, Any],
 ) -> dict[str, Any]:
-    """Produce a structured A/B comparison and default-mode recommendation."""
+    """Produce a structured A/B comparison and default-mode recommendation from full end-to-end metrics."""
     recall_delta = round(hybrid_metrics["single_kill_recall"] - cloud_metrics["single_kill_recall"], 4)
     misattr_delta = round(
         hybrid_metrics["teammate_misattribution_rate"] - cloud_metrics["teammate_misattribution_rate"],
@@ -360,8 +450,13 @@ def compare_coarse_strategies(
         and review_delta_min <= 1.5
     )
     return {
+        "evaluation_mode": "end_to_end_fine",
         "cloud": cloud_metrics,
         "hybrid": hybrid_metrics,
+        "upload_sources": {
+            "cloud": cloud_metrics.get("upload_source", "measured"),
+            "hybrid": hybrid_metrics.get("upload_source", "measured"),
+        },
         "delta": {
             "single_kill_recall_delta": recall_delta,
             "teammate_misattribution_delta": misattr_delta,
@@ -377,13 +472,111 @@ def compare_coarse_strategies(
     }
 
 
+def _scoped_measured_cloud_uploads(conn, video_hashes: list[str]) -> tuple[int, int]:
+    """
+    Sum the latest single-pass uploaded bytes strictly for participating benchmark video_hashes.
+    Returns (total_bytes, distinct_measured_video_count).
+    """
+    clean_hashes = [h for h in dict.fromkeys(video_hashes) if h]
+    if not clean_hashes:
+        return 0, 0
+    placeholders = ",".join("?" for _ in clean_hashes)
+    row = conn.execute(
+        f"""
+        SELECT
+            COALESCE(SUM(bytes_uploaded), 0) AS total_bytes,
+            COUNT(DISTINCT file_hash) AS video_cnt
+        FROM scan_uploads
+        WHERE id IN (
+            SELECT MAX(id)
+            FROM scan_uploads
+            WHERE file_hash IN ({placeholders})
+            GROUP BY file_hash, stage, proxy_key
+        )
+        """,
+        clean_hashes,
+    ).fetchone()
+    return int(row["total_bytes"] or 0), int(row["video_cnt"] or 0)
+
+
+def _run_fine_on_windows(
+    *,
+    video_paths: dict[str, Path],
+    windows_by_video: dict[str, list[tuple[float, float]]],
+    config: AppConfig,
+    analyzer: GeminiVideoAnalyzer,
+    eval_cache: dict[tuple[str, float, float], tuple[list[dict[str, Any]], int]],
+    progress_cb: Optional[Callable[[str], None]] = None,
+) -> tuple[dict[str, list[dict[str, Any]]], int]:
+    """Run Stage 2 fine analysis independently on a strategy's windows, returning (events_by_video, fine_upload_bytes)."""
+    log = progress_cb or (lambda m: None)
+    cache_dir = config.resolve_path(config.library.cache_dir) / "eval_coarse_fine"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    events_by_video: dict[str, list[dict[str, Any]]] = {}
+    fine_bytes = 0
+
+    for vh, wins in windows_by_video.items():
+        vp = video_paths.get(vh)
+        if vp is None or not vp.is_file():
+            events_by_video[vh] = []
+            continue
+        meta = probe_video(vp)
+        vid_events: list[dict[str, Any]] = []
+        for idx, (ws, we) in enumerate(wins):
+            ws_r, we_r = round(float(ws), 3), round(float(we), 3)
+            key = (vh, ws_r, we_r)
+            if key not in eval_cache:
+                proxy_path = cut_fine_proxy(
+                    video_path=vp,
+                    meta=meta,
+                    start_sec=ws_r,
+                    end_sec=we_r,
+                    output_path=cache_dir / vh / f"eval_{idx:03d}_{int(ws_r)}_{int(we_r)}.mp4",
+                    cache=True,
+                    target_height=config.proxy.fine_height,
+                    target_fps=config.proxy.fine_fps,
+                    audio_bitrate=config.proxy.fine_audio_bitrate,
+                    crf=config.proxy.fine_crf,
+                )
+                log(f"  · 评测精析 {vp.name} [{ws_r:.1f}s - {we_r:.1f}s]...")
+                raw_res, _ = analyzer.analyze_video_with_usage(
+                    video_path=proxy_path,
+                    system_prompt=FINE_SYSTEM_PROMPT,
+                    user_prompt=build_fine_user_prompt(max(0.5, we_r - ws_r), ""),
+                    response_model=FineScanResult,
+                    model=config.gemini.fine_model,
+                    thinking_level=config.gemini.fine_thinking_level,
+                    processing_mode="static",
+                    sample_fps=config.proxy.fine_fps,
+                )
+                ev_res = evaluate_fine_result(raw_res, window_start=ws_r, window_end=we_r)
+                ev_dicts = [e.model_dump() for e in ev_res.events]
+                eval_cache[key] = (ev_dicts, int(proxy_path.stat().st_size))
+            cached_evs, proxy_bytes = eval_cache[key]
+            fine_bytes += proxy_bytes
+            vid_events.extend(cached_evs)
+        events_by_video[vh] = vid_events
+    return events_by_video, fine_bytes
+
+
 def benchmark_local_hybrid_against_db(
     db,
     cases_bundle_or_path: dict[str, Any] | str | Path,
+    *,
+    run_fine: bool = False,
+    config: Optional[AppConfig] = None,
+    analyzer: Optional[GeminiVideoAnalyzer] = None,
+    progress_cb: Optional[Callable[[str], None]] = None,
 ) -> dict[str, Any]:
     """
-    Offline comparison helper: compares stored cloud coarse windows in SQLite against fresh
-    local hybrid proposals on the annotated videos referenced in a bad-cases export JSON.
+    Compare cloud coarse windows stored in SQLite against fresh local hybrid proposals
+    on the annotated videos referenced in a bad-cases export JSON.
+
+    - Offline mode (run_fine=False, default): compares annotated-point window coverage and
+      scoped measured/estimated upload bytes without faking fine-stage recall from cloud events.
+    - End-to-end mode (run_fine=True): runs Stage 2 fine analysis independently on BOTH
+      cloud windows and hybrid windows so newly recovered single kills and new false positives
+      are accurately measured before recommending a default strategy.
     """
     bundle = (
         json.loads(Path(cases_bundle_or_path).read_text(encoding="utf-8"))
@@ -396,17 +589,35 @@ def benchmark_local_hybrid_against_db(
     video_durations: dict[str, float] = {}
     cloud_windows: dict[str, list[tuple[float, float]]] = {}
     hybrid_windows: dict[str, list[tuple[float, float]]] = {}
-    cloud_events: dict[str, list[dict[str, Any]]] = {}
-    hybrid_events: dict[str, list[dict[str, Any]]] = {}
+    missing_sources: list[dict[str, Any]] = []
 
     with db._connect() as conn:
         for c in cases:
             vh = str(c["video_hash"])
             src = Path(c.get("source_video") or "")
-            if src.exists():
-                video_paths[vh] = src
+            if vh not in video_paths:
+                matched_path: Optional[Path] = None
+                if src.is_file() and (not vh or compute_fast_file_hash(src) == vh):
+                    matched_path = src.resolve()
+                else:
+                    v_lookup = conn.execute(
+                        "SELECT file_path FROM source_videos WHERE file_hash = ? AND file_path IS NOT NULL LIMIT 1",
+                        (vh,),
+                    ).fetchone()
+                    if v_lookup and v_lookup["file_path"]:
+                        cand = Path(v_lookup["file_path"])
+                        if cand.is_file() and compute_fast_file_hash(cand) == vh:
+                            matched_path = cand.resolve()
+                if matched_path is not None:
+                    video_paths[vh] = matched_path
+                elif src:
+                    missing_sources.append(
+                        {"video_hash": vh, "source_video": str(src), "reason": "原录像缺失或指纹不匹配"}
+                    )
+
             gt_rows.append(
                 {
+                    "case_id": c.get("case_id"),
                     "video_hash": vh,
                     "peak_sec": float(c["source_range"]["peak_sec"]),
                     "scenario": c["human_expected"].get("case_type") or "other",
@@ -428,42 +639,121 @@ def benchmark_local_hybrid_against_db(
                             (vid,),
                         )
                     ]
-                    evs = [
-                        {"event_time_sec": float(r["event_time_sec"]), "attribution": r["attribution"]}
-                        for r in conn.execute(
-                            "SELECT event_time_sec, attribution FROM window_events WHERE video_id = ?",
-                            (vid,),
-                        )
-                    ]
-                    cloud_events[vh] = evs
-                elif src.exists():
-                    video_durations[vh] = probe_video(src).duration_sec
+                elif vh in video_paths:
+                    video_durations[vh] = probe_video(video_paths[vh]).duration_sec
                     cloud_windows[vh] = []
-                    cloud_events[vh] = []
 
-        # Estimate upload bytes for cloud vs hybrid (fine-only bytes proportional to total window duration)
-        cloud_up = int(
-            conn.execute(
-                "SELECT COALESCE(SUM(bytes_uploaded), 0) FROM scan_uploads"
-            ).fetchone()[0]
-        )
+        participating_hashes = list(video_durations.keys())
+        scoped_cloud_measured, measured_vid_cnt = _scoped_measured_cloud_uploads(conn, participating_hashes)
+        if participating_hashes:
+            ph = ",".join("?" for _ in participating_hashes)
+            coarse_row = conn.execute(
+                f"""
+                SELECT COALESCE(SUM(bytes_uploaded), 0) AS b, COUNT(DISTINCT file_hash) AS cnt
+                FROM scan_uploads
+                WHERE id IN (
+                    SELECT MAX(id) FROM scan_uploads
+                    WHERE file_hash IN ({ph}) AND stage = 'stage1_coarse'
+                    GROUP BY file_hash, stage, proxy_key
+                )
+                """,
+                participating_hashes,
+            ).fetchone()
+            scoped_coarse_measured = int(coarse_row["b"] or 0)
+            coarse_measured_cnt = int(coarse_row["cnt"] or 0)
+        else:
+            scoped_coarse_measured, coarse_measured_cnt = 0, 0
 
     for vh, vp in video_paths.items():
         proposal = propose_hybrid_candidates(vp)
         hybrid_windows[vh] = [(iv.start_sec, iv.end_sec) for iv in proposal.merged_intervals]
-        # Events that fall inside hybrid windows would be seen by Stage 2 fine model
-        hybrid_events[vh] = [
-            ev
-            for ev in cloud_events.get(vh, [])
-            if any(a - 0.5 <= ev["event_time_sec"] <= b + 0.5 for a, b in hybrid_windows[vh])
-        ]
 
-    # Estimate bytes (~0.35 MB/s for fine 1080p/6fps, ~0.045 MB/s for coarse 480p/1.5fps)
+    # Consistent estimates (~0.35 MB/s for fine 1080p/6fps, ~0.045 MB/s for coarse 480p/1.5fps)
     cloud_win_sec = sum(b - a for ws in cloud_windows.values() for a, b in ws)
     hybrid_win_sec = sum(b - a for ws in hybrid_windows.values() for a, b in ws)
     total_vod_sec = sum(video_durations.values())
-    est_cloud_bytes = cloud_up if cloud_up > 0 else int((total_vod_sec * 0.045 + cloud_win_sec * 0.35) * 1024 * 1024)
+    est_cloud_coarse_bytes = int(total_vod_sec * 0.045 * 1024 * 1024)
+    est_cloud_bytes = int((total_vod_sec * 0.045 + cloud_win_sec * 0.35) * 1024 * 1024)
     est_hybrid_bytes = int((hybrid_win_sec * 0.35) * 1024 * 1024)
+
+    all_cloud_measured = len(participating_hashes) > 0 and measured_vid_cnt == len(participating_hashes)
+
+    if not run_fine:
+        cloud_upload_bytes = scoped_cloud_measured if all_cloud_measured else est_cloud_bytes
+        cloud_cov = evaluate_window_coverage(
+            strategy_name="cloud",
+            ground_truth_cases=gt_rows,
+            candidate_windows_by_video=cloud_windows,
+            video_durations_sec=video_durations,
+            uploaded_bytes_total=cloud_upload_bytes,
+            upload_source="measured" if all_cloud_measured else "estimated",
+            measured_upload_bytes=scoped_cloud_measured if measured_vid_cnt > 0 else None,
+            estimated_upload_bytes=est_cloud_bytes,
+        )
+        hybrid_cov = evaluate_window_coverage(
+            strategy_name="hybrid",
+            ground_truth_cases=gt_rows,
+            candidate_windows_by_video=hybrid_windows,
+            video_durations_sec=video_durations,
+            uploaded_bytes_total=est_hybrid_bytes,
+            upload_source="estimated",
+            measured_upload_bytes=None,
+            estimated_upload_bytes=est_hybrid_bytes,
+        )
+        cloud_set = set(cloud_cov["covered_case_ids"])
+        hybrid_set = set(hybrid_cov["covered_case_ids"])
+        return {
+            "evaluation_mode": "window_coverage_offline",
+            "cloud": cloud_cov,
+            "hybrid": hybrid_cov,
+            "upload_sources": {
+                "cloud": cloud_cov["upload_source"],
+                "hybrid": hybrid_cov["upload_source"],
+            },
+            "delta": {
+                "window_coverage_delta": round(
+                    hybrid_cov["window_coverage_rate"] - cloud_cov["window_coverage_rate"], 4
+                ),
+                "newly_covered_by_hybrid": sorted(hybrid_set - cloud_set),
+                "missed_by_hybrid": sorted(cloud_set - hybrid_set),
+                "estimated_upload_saving_pct": (
+                    round(100.0 * (est_cloud_bytes - est_hybrid_bytes) / max(1, est_cloud_bytes), 2)
+                    if est_cloud_bytes > 0
+                    else 0.0
+                ),
+            },
+            "missing_sources": missing_sources,
+            "recommended_default": "inconclusive",
+            "rationale": (
+                "离线阶段仅对比人工标注点的窗口覆盖率与估算/实测流量（未对混合窗口独立运行精析，"
+                "无法统计混合新找回单杀的最终通过率与新窗口误报）；请加 --run-fine 对两组窗口分别运行精析后再决定默认模式。"
+            ),
+        }
+
+    # Full end-to-end mode: independently run Stage 2 fine analysis on BOTH cloud and hybrid windows!
+    cfg = config or AppConfig()
+    client = analyzer or GeminiVideoAnalyzer(cfg)
+    shared_eval_cache: dict[tuple[str, float, float], tuple[list[dict[str, Any]], int]] = {}
+    cloud_events, cloud_fine_bytes = _run_fine_on_windows(
+        video_paths=video_paths,
+        windows_by_video=cloud_windows,
+        config=cfg,
+        analyzer=client,
+        eval_cache=shared_eval_cache,
+        progress_cb=progress_cb,
+    )
+    hybrid_events, hybrid_fine_bytes = _run_fine_on_windows(
+        video_paths=video_paths,
+        windows_by_video=hybrid_windows,
+        config=cfg,
+        analyzer=client,
+        eval_cache=shared_eval_cache,
+        progress_cb=progress_cb,
+    )
+
+    coarse_measured_all = len(participating_hashes) > 0 and coarse_measured_cnt == len(participating_hashes)
+    cloud_total_bytes = (scoped_coarse_measured if coarse_measured_all else est_cloud_coarse_bytes) + cloud_fine_bytes
+    cloud_source = "measured" if coarse_measured_all else "estimated_coarse_plus_measured_fine"
 
     cloud_m = evaluate_strategy_metrics(
         strategy_name="cloud",
@@ -471,7 +761,10 @@ def benchmark_local_hybrid_against_db(
         candidate_windows_by_video=cloud_windows,
         predicted_events_by_video=cloud_events,
         video_durations_sec=video_durations,
-        uploaded_bytes_total=est_cloud_bytes,
+        uploaded_bytes_total=cloud_total_bytes,
+        upload_source=cloud_source,
+        measured_upload_bytes=(scoped_coarse_measured + cloud_fine_bytes) if coarse_measured_all else cloud_fine_bytes,
+        estimated_upload_bytes=est_cloud_bytes,
     )
     hybrid_m = evaluate_strategy_metrics(
         strategy_name="hybrid",
@@ -479,6 +772,11 @@ def benchmark_local_hybrid_against_db(
         candidate_windows_by_video=hybrid_windows,
         predicted_events_by_video=hybrid_events,
         video_durations_sec=video_durations,
-        uploaded_bytes_total=est_hybrid_bytes,
+        uploaded_bytes_total=hybrid_fine_bytes,
+        upload_source="measured",
+        measured_upload_bytes=hybrid_fine_bytes,
+        estimated_upload_bytes=est_hybrid_bytes,
     )
-    return compare_coarse_strategies(cloud_m, hybrid_m)
+    comp = compare_coarse_strategies(cloud_m, hybrid_m)
+    comp["missing_sources"] = missing_sources
+    return comp

@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import re
 from typing import Any, Callable, Optional
 
 from .attribution import AttributionEvaluation, HUD_RULE_VERSION, evaluate_fine_result
@@ -26,6 +27,102 @@ from .schemas import (
 )
 
 
+_EMPTY_WEAPON_PLACEHOLDERS = {"", "未知", "unknown", "none", "n/a", "na", "无", "-"}
+
+# Canonical Apex Legends weapon alias table (normalized key -> canonical token)
+_WEAPON_ALIASES: dict[str, str] = {
+    "r301": "r301",
+    "r301卡宾枪": "r301",
+    "301": "r301",
+    "r99": "r99",
+    "r99冲锋枪": "r99",
+    "car": "car",
+    "car冲锋枪": "car",
+    "carsmg": "car",
+    "平行": "flatline",
+    "平行步枪": "flatline",
+    "vk47": "flatline",
+    "vk47平行": "flatline",
+    "vk47平行步枪": "flatline",
+    "flatline": "flatline",
+    "小帮手": "wingman",
+    "辅助手枪": "wingman",
+    "wingman": "wingman",
+    "和平": "peacekeeper",
+    "和平捍卫者": "peacekeeper",
+    "pk": "peacekeeper",
+    "peacekeeper": "peacekeeper",
+    "敖犬": "mastiff",
+    "敖犬霰弹枪": "mastiff",
+    "mastiff": "mastiff",
+    "eva8": "eva8",
+    "eva8自动": "eva8",
+    "莫桑比克": "mozambique",
+    "mozambique": "mozambique",
+    "克雷贝尔": "kraber",
+    "克莱伯": "kraber",
+    "kraber": "kraber",
+    "哨兵": "sentinel",
+    "充能哨兵": "sentinel",
+    "sentinel": "sentinel",
+    "电能": "volt",
+    "电能冲锋枪": "volt",
+    "volt": "volt",
+    "哈沃克": "havoc",
+    "哈沃克步枪": "havoc",
+    "havoc": "havoc",
+    "复仇女神": "nemesis",
+    "nemesis": "nemesis",
+    "赫姆洛克": "hemlok",
+    "hemlok": "hemlok",
+    "转换者": "alternator",
+    "转换者冲锋枪": "alternator",
+    "alternator": "alternator",
+    "猎兽": "prowler",
+    "猎兽冲锋枪": "prowler",
+    "prowler": "prowler",
+    "暴走": "rampage",
+    "rampage": "rampage",
+    "专注": "devotion",
+    "专注轻机枪": "devotion",
+    "devotion": "devotion",
+    "喷火": "spitfire",
+    "喷火轻机枪": "spitfire",
+    "spitfire": "spitfire",
+    "lstar": "lstar",
+    "l之星": "lstar",
+    "3030": "3030",
+    "3030连发枪": "3030",
+    "g7": "g7",
+    "g7侦察枪": "g7",
+    "长弓": "longbow",
+    "长弓精准步枪": "longbow",
+    "longbow": "longbow",
+    "三重": "tripletake",
+    "三重式狙击枪": "tripletake",
+    "tripletake": "tripletake",
+    "充能步枪": "chargerifle",
+    "滋崩": "chargerifle",
+    "chargerifle": "chargerifle",
+    "博切克": "bocek",
+    "复合弓": "bocek",
+    "bocek": "bocek",
+    "p2020": "p2020",
+    "re45": "re45",
+}
+
+
+def normalize_weapon_name(name: str) -> str:
+    """Normalize an Apex weapon name to a canonical identifier, or '' if empty/unknown."""
+    raw = str(name or "").strip().lower()
+    if raw in _EMPTY_WEAPON_PLACEHOLDERS:
+        return ""
+    compact = re.sub(r"[\s\-_·./()（）]+", "", raw)
+    if compact in _EMPTY_WEAPON_PLACEHOLDERS:
+        return ""
+    return _WEAPON_ALIASES.get(compact, compact)
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -42,6 +139,62 @@ def _case_replay_window(case: dict[str, Any], duration_sec: Optional[float] = No
         end = min(float(duration_sec), end)
         start = min(start, max(0.0, end - 1.0))
     return round(start, 3), round(end, 3)
+
+
+def _case_coarse_hint(case: dict[str, Any]) -> str:
+    """Return ONLY the original coarse scan hint (never human_expected.note) to prevent replay data leakage."""
+    hint = case.get("coarse_hint")
+    if isinstance(hint, str) and hint.strip():
+        return hint.strip()
+    wr = case.get("window_range")
+    if isinstance(wr, dict):
+        wr_hint = wr.get("hint")
+        if isinstance(wr_hint, str) and wr_hint.strip():
+            return wr_hint.strip()
+    return ""
+
+
+def _resolve_verified_source_video(
+    case: dict[str, Any],
+    *,
+    db: Optional[HighlightDatabase] = None,
+) -> tuple[Optional[Path], str, Optional[str]]:
+    """
+    Resolve and verify the source recording file hash against case['video_hash'].
+    Prevents cutting or uploading a different match if the recording software overwrote the path.
+    Returns (verified_path, verified_hash, error_reason).
+    """
+    expected_hash = str(case.get("video_hash") or "").strip()
+    candidates: list[Path] = []
+    raw_src = str(case.get("source_video") or "").strip()
+    if raw_src:
+        candidates.append(Path(raw_src))
+
+    if db is not None and expected_hash:
+        with db._connect() as conn:
+            row = conn.execute(
+                "SELECT file_path FROM source_videos WHERE file_hash = ? AND file_path IS NOT NULL LIMIT 1",
+                (expected_hash,),
+            ).fetchone()
+            if row and row["file_path"]:
+                p = Path(row["file_path"])
+                if all(str(p) != str(c) for c in candidates):
+                    candidates.append(p)
+
+    mismatch_msg: Optional[str] = None
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        actual_hash = compute_fast_file_hash(cand)
+        if not expected_hash or actual_hash == expected_hash:
+            return cand.resolve(), actual_hash, None
+        mismatch_msg = (
+            f"原录像指纹不匹配（文件已被覆盖或替换：{cand.name}，期望 {expected_hash}，实际 {actual_hash}）"
+        )
+
+    if mismatch_msg:
+        return None, expected_hash, mismatch_msg
+    return None, expected_hash, f"找不到匹配指纹的原录像: {raw_src or expected_hash}"
 
 
 def export_bad_cases(
@@ -68,8 +221,13 @@ def export_bad_cases(
     cases: list[dict[str, Any]] = []
     for ann in anns:
         history = lib.get_annotation_history(ann["id"])
+        window_hint = str(ann.get("window_hint") or "")
         window_range = (
-            {"start_sec": float(ann["window_start_sec"]), "end_sec": float(ann["window_end_sec"])}
+            {
+                "start_sec": float(ann["window_start_sec"]),
+                "end_sec": float(ann["window_end_sec"]),
+                "hint": window_hint,
+            }
             if ann["window_start_sec"] is not None and ann["window_end_sec"] is not None
             else None
         )
@@ -84,6 +242,7 @@ def export_bad_cases(
             "video_name": ann["video_name"],
             "source_video": ann["source_video"],
             "asset_key": ann["asset_key"],
+            "coarse_hint": window_hint,
             "window_range": window_range,
             "source_range": {
                 "source_time_sec": ann["source_time_sec"],
@@ -115,14 +274,14 @@ def export_bad_cases(
             "updated_at": ann["updated_at"],
         }
 
-        if include_clips and clip_root is not None and ann["source_video"]:
-            src = Path(ann["source_video"])
-            if src.exists():
-                meta = probe_video(src)
+        if include_clips and clip_root is not None:
+            verified_src, verified_hash, err = _resolve_verified_source_video(case, db=db)
+            if verified_src is not None:
+                meta = probe_video(verified_src)
                 ws, we = _case_replay_window(case, meta.duration_sec)
-                clip_out = clip_root / f"case_{ann['id']:04d}_{ann['video_hash']}_{int(ws)}_{int(we)}.mp4"
+                clip_out = clip_root / f"case_{ann['id']:04d}_{verified_hash}_{int(ws)}_{int(we)}.mp4"
                 rendered = cut_fine_proxy(
-                    video_path=src,
+                    video_path=verified_src,
                     meta=meta,
                     start_sec=ws,
                     end_sec=we,
@@ -134,6 +293,10 @@ def export_bad_cases(
                     crf=cfg.proxy.fine_crf,
                 )
                 case["clip_path"] = str(rendered)
+                case["clip_hash"] = compute_fast_file_hash(rendered)
+            else:
+                case["source_missing"] = True
+                case["clip_missing_reason"] = err
 
         case["diagnosis"] = diagnose_case_stage(case)
         cases.append(case)
@@ -206,7 +369,8 @@ def check_events_against_expected(
     """Compare observed events against human expectation near peak_sec."""
     exp_attr = str(expected.get("attribution") or "").strip().lower()
     exp_ev = str(expected.get("event_type") or "").strip().lower()
-    exp_weapon = str(expected.get("weapon") or "").strip().lower()
+    exp_weapon_raw = str(expected.get("weapon") or "").strip()
+    exp_weapon_norm = normalize_weapon_name(exp_weapon_raw)
     case_type = str(expected.get("case_type") or "").strip().lower()
 
     nearby = [
@@ -216,6 +380,24 @@ def check_events_against_expected(
     ]
     nearby.sort(key=lambda ev: abs(float(ev["event_time_sec"]) - peak_sec))
     closest = nearby[0] if nearby else None
+
+    # Strictly distinguish "no kill occurred at all" (false_positive / attribution=none)
+    # from "a kill occurred, but belonged to a teammate".
+    if exp_attr == "none" or case_type == "false_positive" or exp_ev == "none":
+        if nearby:
+            return {
+                "passed": False,
+                "matched_event": closest,
+                "detail": (
+                    f"误报事件仍存在（归属={closest.get('attribution')}，"
+                    f"事件={closest.get('event_type')}），审片队列仍会展示该假候选"
+                ),
+            }
+        return {
+            "passed": True,
+            "matched_event": None,
+            "detail": "误报已消除，未产出假事件",
+        }
 
     if exp_attr == "player":
         player_matches = [ev for ev in nearby if ev.get("attribution") == "player"]
@@ -232,17 +414,24 @@ def check_events_against_expected(
                 "matched_event": chosen,
                 "detail": f"事件类型不符（期望 {exp_ev}，实际 {chosen.get('event_type')}）",
             }
-        if case_type == "wrong_weapon" and exp_weapon:
-            actual_w = str(chosen.get("weapon") or "").lower()
-            if exp_weapon not in actual_w and actual_w not in exp_weapon:
+        if case_type == "wrong_weapon" and exp_weapon_norm:
+            actual_raw = str(chosen.get("weapon") or "")
+            actual_norm = normalize_weapon_name(actual_raw)
+            if not actual_norm:
                 return {
                     "passed": False,
                     "matched_event": chosen,
-                    "detail": f"武器不符（期望 {exp_weapon}，实际 {chosen.get('weapon')}）",
+                    "detail": f"武器识别为空或未知（期望 {exp_weapon_raw}）",
+                }
+            if actual_norm != exp_weapon_norm:
+                return {
+                    "passed": False,
+                    "matched_event": chosen,
+                    "detail": f"武器不符（期望 {exp_weapon_raw}，实际 {actual_raw}）",
                 }
         return {"passed": True, "matched_event": chosen, "detail": "命中玩家事件且归属一致"}
 
-    if exp_attr in {"teammate", "none"}:
+    if exp_attr == "teammate":
         player_fp = [ev for ev in nearby if ev.get("attribution") == "player"]
         if player_fp:
             return {
@@ -286,13 +475,12 @@ def diagnose_case_stage(case: dict[str, Any], *, time_tolerance_sec: float = 2.0
 
     rule_events = _events_from_rule_output(rule_dict, win_start)
     if rule_events is None:
-        # Fallback to original_judgment if legacy case had no saved rule_output
         oj = case.get("original_judgment")
         if oj and oj.get("peak_moment_sec") is not None:
             rule_events = [
                 {
                     "event_time_sec": float(oj["peak_moment_sec"]),
-                    "event_type": "knock",
+                    "event_type": oj.get("event_type") or "knock",
                     "weapon": (oj.get("weapons") or [""])[0],
                     "attribution": oj.get("attribution") or ("uncertain" if oj.get("uncertain") else "player"),
                 }
@@ -418,11 +606,12 @@ def replay_bad_cases_windows(
     config: AppConfig,
     *,
     analyzer: Optional[GeminiVideoAnalyzer] = None,
+    db: Optional[HighlightDatabase] = None,
     rule_fn: Callable[..., AttributionEvaluation] = evaluate_fine_result,
     time_tolerance_sec: float = 2.0,
     progress_cb: Optional[Callable[[str], None]] = None,
 ) -> dict[str, Any]:
-    """Targeted window replay: rerun ONLY the affected video intervals, then compare old vs new vs human expected."""
+    """Targeted window replay: rerun ONLY the affected video intervals after verifying file hashes."""
     log = progress_cb or (lambda m: None)
     bundle = (
         json.loads(Path(cases_bundle_or_path).read_text(encoding="utf-8"))
@@ -433,7 +622,7 @@ def replay_bad_cases_windows(
     cache_dir = config.resolve_path(config.library.cache_dir) / "bad_case_replay"
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    # Deduplicate windows by (source_video, start, end) so multiple cases in one fight run once
+    # Deduplicate windows by (verified_hash, start, end) so multiple cases in one fight run once
     window_eval_cache: dict[tuple[str, float, float], AttributionEvaluation] = {}
     rerun_windows = 0
     total_in_tok = 0
@@ -445,39 +634,61 @@ def replay_bad_cases_windows(
 
     for case in bundle.get("cases", []):
         diag = diagnose_case_stage(case, time_tolerance_sec=time_tolerance_sec)
-        src_path = Path(case.get("clip_path") or case.get("source_video") or "")
-        if not src_path.exists():
-            counts["skipped"] += 1
-            results.append(
-                {
-                    "case_id": case["case_id"],
-                    "video_name": case["video_name"],
-                    "case_type": case["human_expected"]["case_type"],
-                    "status": "skipped",
-                    "diagnosis": diag,
-                    "detail": f"视频文件不可访问: {src_path}",
-                }
-            )
-            continue
 
-        using_exported_clip = bool(case.get("clip_path") and Path(case["clip_path"]).exists())
-        if using_exported_clip:
+        clip_raw = str(case.get("clip_path") or "").strip()
+        clip_path = Path(clip_raw) if clip_raw else None
+        proxy_path: Optional[Path] = None
+        ws: float = 0.0
+        we: float = 0.0
+        cache_key: tuple[str, float, float]
+
+        if clip_path is not None and clip_path.is_file():
+            expected_clip_hash = str(case.get("clip_hash") or "").strip()
+            actual_clip_hash = compute_fast_file_hash(clip_path)
+            if expected_clip_hash and actual_clip_hash != expected_clip_hash:
+                counts["skipped"] += 1
+                results.append(
+                    {
+                        "case_id": case["case_id"],
+                        "video_name": case["video_name"],
+                        "case_type": case["human_expected"]["case_type"],
+                        "status": "skipped",
+                        "missing_source": True,
+                        "diagnosis": diag,
+                        "detail": f"离线切片指纹不匹配（期望 {expected_clip_hash}，实际 {actual_clip_hash}）",
+                    }
+                )
+                continue
             ws, we = _case_replay_window(case)
             clip_dur = max(0.5, we - ws)
-            proxy_path = src_path
-            cache_key = (str(src_path.resolve()), ws, we)
+            proxy_path = clip_path.resolve()
+            cache_key = (f"clip:{actual_clip_hash}", ws, we)
         else:
-            meta = probe_video(src_path)
+            verified_src, verified_hash, err = _resolve_verified_source_video(case, db=db)
+            if verified_src is None:
+                counts["skipped"] += 1
+                results.append(
+                    {
+                        "case_id": case["case_id"],
+                        "video_name": case["video_name"],
+                        "case_type": case["human_expected"]["case_type"],
+                        "status": "skipped",
+                        "missing_source": True,
+                        "diagnosis": diag,
+                        "detail": err or "找不到匹配原片",
+                    }
+                )
+                continue
+            meta = probe_video(verified_src)
             ws, we = _case_replay_window(case, meta.duration_sec)
             clip_dur = max(0.5, we - ws)
-            cache_key = (str(src_path.resolve()), ws, we)
-            v_hash = case.get("video_hash") or compute_fast_file_hash(src_path)
+            cache_key = (verified_hash, ws, we)
             proxy_path = cut_fine_proxy(
-                video_path=src_path,
+                video_path=verified_src,
                 meta=meta,
                 start_sec=ws,
                 end_sec=we,
-                output_path=cache_dir / v_hash / f"replay_{int(ws)}_{int(we)}.mp4",
+                output_path=cache_dir / verified_hash / f"replay_{int(ws)}_{int(we)}.mp4",
                 cache=True,
                 target_height=config.proxy.fine_height,
                 target_fps=config.proxy.fine_fps,
@@ -486,11 +697,12 @@ def replay_bad_cases_windows(
             )
 
         if cache_key not in window_eval_cache:
+            coarse_hint = _case_coarse_hint(case)
             log(f"  · 定向回放 Case #{case['case_id']} ({case['video_name']} [{ws:.1f}s-{we:.1f}s])...")
             raw_res, usage = client.analyze_video_with_usage(
                 video_path=proxy_path,
                 system_prompt=FINE_SYSTEM_PROMPT,
-                user_prompt=build_fine_user_prompt(clip_dur, case["human_expected"].get("note", "")),
+                user_prompt=build_fine_user_prompt(clip_dur, coarse_hint),
                 response_model=FineScanResult,
                 model=config.gemini.fine_model,
                 thinking_level=config.gemini.fine_thinking_level,
@@ -552,8 +764,10 @@ def prepare_replay_manifest(
     cases_bundle_or_path: dict[str, Any] | str | Path,
     config: AppConfig,
     output_manifest: str | Path,
+    *,
+    db: Optional[HighlightDatabase] = None,
 ) -> dict[str, Any]:
-    """Prepare a targeted zero-API replay manifest containing ONLY the affected bad-case windows."""
+    """Prepare a targeted zero-API replay manifest containing ONLY verified affected bad-case windows."""
     bundle = (
         json.loads(Path(cases_bundle_or_path).read_text(encoding="utf-8"))
         if isinstance(cases_bundle_or_path, (str, Path))
@@ -563,39 +777,48 @@ def prepare_replay_manifest(
     cache_dir.mkdir(parents=True, exist_ok=True)
     seen: set[tuple[str, float, float]] = set()
     tasks: list[dict[str, Any]] = []
+    skipped_cases: list[dict[str, Any]] = []
 
     for case in bundle.get("cases", []):
-        src = Path(case.get("source_video") or "")
-        if not src.exists():
+        verified_src, verified_hash, err = _resolve_verified_source_video(case, db=db)
+        if verified_src is None:
+            skipped_cases.append(
+                {
+                    "case_id": case["case_id"],
+                    "video_name": case["video_name"],
+                    "reason": err or "找不到匹配原片",
+                }
+            )
             continue
-        meta = probe_video(src)
+        meta = probe_video(verified_src)
         ws, we = _case_replay_window(case, meta.duration_sec)
-        key = (str(src.resolve()), ws, we)
+        key = (verified_hash, ws, we)
         if key in seen:
             continue
         seen.add(key)
-        v_hash = case.get("video_hash") or compute_fast_file_hash(src)
         proxy_path = cut_fine_proxy(
-            video_path=src,
+            video_path=verified_src,
             meta=meta,
             start_sec=ws,
             end_sec=we,
-            output_path=cache_dir / v_hash / f"replay_{int(ws)}_{int(we)}.mp4",
+            output_path=cache_dir / verified_hash / f"replay_{int(ws)}_{int(we)}.mp4",
             cache=True,
             target_height=config.proxy.fine_height,
             target_fps=config.proxy.fine_fps,
             audio_bitrate=config.proxy.fine_audio_bitrate,
             crf=config.proxy.fine_crf,
         )
+        coarse_hint = _case_coarse_hint(case)
         tasks.append(
             {
                 "case_id": case["case_id"],
-                "video_hash": v_hash,
+                "video_hash": verified_hash,
                 "video_name": case["video_name"],
                 "start_sec": ws,
                 "end_sec": we,
+                "coarse_hint": coarse_hint,
                 "proxy_path": str(proxy_path.resolve()),
-                "user_prompt": build_fine_user_prompt(max(0.5, we - ws), case["human_expected"].get("note", "")),
+                "user_prompt": build_fine_user_prompt(max(0.5, we - ws), coarse_hint),
             }
         )
 
@@ -605,6 +828,7 @@ def prepare_replay_manifest(
         "schema": inlined_json_schema(FineScanResult),
         "schema_version": FINE_SCHEMA_VERSION,
         "tasks": tasks,
+        "skipped_cases": skipped_cases,
     }
     out = Path(output_manifest).expanduser().resolve()
     out.parent.mkdir(parents=True, exist_ok=True)

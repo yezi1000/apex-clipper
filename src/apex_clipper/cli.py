@@ -731,11 +731,19 @@ def cmd_replay_cases(
 ) -> None:
     """改规则/提示词/模型后，定向回放 bad case 并对比旧结果、新结果与人工期望，报告修复与回退案例。"""
     cfg = load_config(config)
+    db = _open_db(cfg)
     mode_clean = mode.strip().lower()
     if mode_clean == "bridge":
         out_path = output or (cases_json.parent / "replay_fine_manifest.json")
-        manifest = prepare_replay_manifest(cases_json, cfg, out_path)
-        console.print(f"[green]已生成定向回放清单（{len(manifest['tasks'])} 个受影响区间）：[/green]{out_path.resolve()}")
+        manifest = prepare_replay_manifest(cases_json, cfg, out_path, db=db)
+        skipped_note = (
+            f"（跳过缺失/指纹不符样本 {len(manifest.get('skipped_cases', []))} 条）"
+            if manifest.get("skipped_cases")
+            else ""
+        )
+        console.print(
+            f"[green]已生成定向回放清单（{len(manifest['tasks'])} 个受影响区间）{skipped_note}：[/green]{out_path.resolve()}"
+        )
         return
     if mode_clean == "rules":
         report = replay_bad_cases_rules(cases_json, time_tolerance_sec=tolerance)
@@ -743,6 +751,7 @@ def cmd_replay_cases(
         report = replay_bad_cases_windows(
             cases_json,
             cfg,
+            db=db,
             time_tolerance_sec=tolerance,
             progress_cb=lambda m: console.print(m),
         )
@@ -767,25 +776,51 @@ def cmd_replay_cases(
 @app.command("eval-coarse")
 def cmd_eval_coarse(
     cases_json: Path = typer.Argument(..., help="人工标注案例 JSON（用于对照云端粗扫与混合粗扫）"),
+    run_fine: bool = typer.Option(False, "--run-fine", help="对云端与混合两组窗口分别运行多模态精析，以衡量最终单杀找回率与误归率"),
     config: Optional[Path] = typer.Option(None, "--config", "-c"),
     output: Optional[Path] = typer.Option(None, "--output", "-o", help="保存对照评测 JSON"),
 ) -> None:
-    """在人工标注录像上对比整局云端粗扫与本地混合粗扫（召回率、误归率、每小时上传量、审核耗时）。"""
+    """在人工标注录像上对比整局云端粗扫与本地混合粗扫（默认离线比较窗口覆盖率，--run-fine 跑完整精析对照）。"""
     cfg = load_config(config)
     db = _open_db(cfg)
-    comp = benchmark_local_hybrid_against_db(db, cases_json)
+    comp = benchmark_local_hybrid_against_db(
+        db,
+        cases_json,
+        run_fine=run_fine,
+        config=cfg,
+        progress_cb=lambda m: console.print(m),
+    )
 
-    t = Table(title="粗扫策略对照评测（Cloud Baseline vs Hybrid Local）")
-    t.add_column("指标", style="cyan")
-    t.add_column("云端粗扫 (cloud)", justify="right")
-    t.add_column("混合粗扫 (hybrid)", justify="right", style="magenta")
     c, h = comp["cloud"], comp["hybrid"]
-    t.add_row("普通单杀找回率", f"{c['single_kill_recall'] * 100:.1f}%", f"{h['single_kill_recall'] * 100:.1f}%")
-    t.add_row("队友击倒误归率", f"{c['teammate_misattribution_rate'] * 100:.1f}%", f"{h['teammate_misattribution_rate'] * 100:.1f}%")
-    t.add_row("每小时录像上传量", f"{c['upload_mb_per_hour']:.1f} MB/h", f"{h['upload_mb_per_hour']:.1f} MB/h")
-    t.add_row("每局估算人工审核", f"{c['est_review_minutes_per_match']:.2f} min", f"{h['est_review_minutes_per_match']:.2f} min")
-    console.print(t)
-    console.print(f"推荐默认模式：[bold]{comp['recommended_default']}[/bold] — {comp['rationale']}")
+    if comp["evaluation_mode"] == "window_coverage_offline":
+        t = Table(title="粗扫策略离线窗口覆盖率对照（未运行独立精析）")
+        t.add_column("指标", style="cyan")
+        t.add_column("云端粗扫 (cloud)", justify="right")
+        t.add_column("混合粗扫 (hybrid)", justify="right", style="magenta")
+        t.add_row("玩家事件窗口覆盖率", f"{c['window_coverage_rate'] * 100:.1f}%", f"{h['window_coverage_rate'] * 100:.1f}%")
+        t.add_row("候选窗口总数", str(c["candidate_windows"]), str(h["candidate_windows"]))
+        t.add_row("每局候选总时长", f"{c['window_minutes_per_match']:.2f} min", f"{h['window_minutes_per_match']:.2f} min")
+        t.add_row(
+            "每小时录像上传量",
+            f"{c['upload_mb_per_hour']:.1f} MB/h ({c['upload_source']})",
+            f"{h['upload_mb_per_hour']:.1f} MB/h ({h['upload_source']})",
+        )
+        console.print(t)
+    else:
+        t = Table(title="粗扫策略端到端精析对照（Cloud Baseline vs Hybrid Local）")
+        t.add_column("指标", style="cyan")
+        t.add_column("云端粗扫 (cloud)", justify="right")
+        t.add_column("混合粗扫 (hybrid)", justify="right", style="magenta")
+        t.add_row("普通单杀找回率", f"{c['single_kill_recall'] * 100:.1f}%", f"{h['single_kill_recall'] * 100:.1f}%")
+        t.add_row("队友击倒误归率", f"{c['teammate_misattribution_rate'] * 100:.1f}%", f"{h['teammate_misattribution_rate'] * 100:.1f}%")
+        t.add_row(
+            "每小时录像上传量",
+            f"{c['upload_mb_per_hour']:.1f} MB/h ({c['upload_source']})",
+            f"{h['upload_mb_per_hour']:.1f} MB/h ({h['upload_source']})",
+        )
+        t.add_row("每局估算人工审核", f"{c['est_review_minutes_per_match']:.2f} min", f"{h['est_review_minutes_per_match']:.2f} min")
+        console.print(t)
+    console.print(f"默认模式结论：[bold]{comp['recommended_default']}[/bold] — {comp['rationale']}")
     if output:
         output.resolve().write_text(json.dumps(comp, ensure_ascii=False, indent=2), encoding="utf-8")
 

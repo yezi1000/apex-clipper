@@ -141,6 +141,9 @@ class HighlightDatabase:
             ):
                 if col_name not in rw_cols:
                     conn.execute(f"ALTER TABLE review_windows ADD COLUMN {col_name} {col_ddl}")
+            ann_cols = {r["name"] for r in conn.execute("PRAGMA table_info(review_annotations)")}
+            if "window_hint" not in ann_cols:
+                conn.execute("ALTER TABLE review_annotations ADD COLUMN window_hint TEXT NOT NULL DEFAULT ''")
             migrate_review_assets_if_needed(conn)
 
     def get_scanned_video(self, file_hash: str) -> Optional[dict[str, Any]]:

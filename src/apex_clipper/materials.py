@@ -155,6 +155,7 @@ CREATE TABLE IF NOT EXISTS review_annotations(
  window_id INTEGER REFERENCES review_windows(id) ON DELETE SET NULL,
  window_start_sec REAL,
  window_end_sec REAL,
+ window_hint TEXT NOT NULL DEFAULT '',
  source_time_sec REAL NOT NULL,
  start_sec REAL NOT NULL,
  peak_sec REAL NOT NULL,
@@ -409,6 +410,7 @@ def build_kill_asset(
     one_clip: bool,
     uncertain: bool,
     *,
+    event_type: str = "knock",
     window_id: Optional[int] = None,
     source_kind: str = "window",
     attribution_info: Optional[dict] = None,
@@ -431,6 +433,8 @@ def build_kill_asset(
         tags=["一梭子"] if one_clip else [],
         hook_caption=note or f"{weapon} · {'待确认' if uncertain else '击倒'}",
     )
+    info = dict(attribution_info or {})
+    info.setdefault("event_type", event_type)
     return _build_asset_dict(
         video,
         "kill",
@@ -440,7 +444,7 @@ def build_kill_asset(
         is_valid_scene=False,
         window_id=window_id,
         source_kind=source_kind,
-        attribution_info=attribution_info,
+        attribution_info=info,
     )
 
 
@@ -460,6 +464,8 @@ def upsert_review_asset_row(conn, item: dict) -> None:
     ]
     search_text = " ".join(p for p in search_parts if p).lower()
     extra = {}
+    if item.get("event_type"):
+        extra["event_type"] = item["event_type"]
     if item.get("hud_evidence"):
         extra["hud_evidence"] = item["hud_evidence"]
     if item.get("rule_version"):
@@ -571,6 +577,8 @@ def row_to_review_asset(row, *, threshold: float = 5.5) -> dict:
         item["before_frame_sec"] = float(row["before_frame_sec"])
     if row["after_frame_sec"] is not None:
         item["after_frame_sec"] = float(row["after_frame_sec"])
+    if extra.get("event_type"):
+        item["event_type"] = extra["event_type"]
     if extra.get("hud_evidence"):
         item["hud_evidence"] = extra["hud_evidence"]
     if extra.get("rule_version"):
@@ -647,6 +655,7 @@ def sync_video_assets_conn(conn, video_id: int, *, threshold: float = 5.5) -> in
                             k.is_headshot,
                             k.is_one_clip,
                             k.event_type == "elimination",
+                            event_type=k.event_type,
                             window_id=window_id,
                             source_kind=source_kind,
                         )
@@ -673,9 +682,11 @@ def sync_video_assets_conn(conn, video_id: int, *, threshold: float = 5.5) -> in
                         bool(ev["is_headshot"]),
                         bool(ev["is_one_clip"]),
                         ev["attribution"] == "uncertain",
+                        event_type=str(ev["event_type"] or "knock"),
                         window_id=wid,
                         source_kind="window",
                         attribution_info={
+                            "event_type": str(ev["event_type"] or "knock"),
                             "raw_attribution": ev["raw_attribution"],
                             "attribution": ev["attribution"],
                             "conflict": bool(ev["conflict"]),
@@ -701,6 +712,7 @@ def sync_video_assets_conn(conn, video_id: int, *, threshold: float = 5.5) -> in
                             e.is_headshot,
                             e.is_one_clip,
                             e.attribution == "uncertain",
+                            event_type=e.event_type,
                             window_id=wid,
                             source_kind="window",
                         )
