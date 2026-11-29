@@ -7,6 +7,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
+from uuid import uuid4
 
 from .attribution import evaluate_fine_result
 from .config import AppConfig
@@ -20,7 +21,7 @@ from .ffmpeg_utils import (
     probe_video,
 )
 from .gemini_client import GeminiVideoAnalyzer, UploadedProxy
-from .materials import save_analysis, scene_records, store_windows, windows_for
+from .materials import record_coarse_batch, save_analysis, scene_records, store_windows, windows_for
 from .pricing import TokenUsage, UsageAccumulator
 from .prompts import (
     COARSE_SYSTEM_PROMPT,
@@ -275,7 +276,11 @@ class ApexMatchScanner:
             )
             acc.add(stage_name, usage)
 
-        def make_upload_cb(stage_name: str, proxy_key: str) -> Callable[[UploadedProxy, bool, str], None]:
+        def make_upload_cb(
+            stage_name: str,
+            proxy_key: str,
+            scan_run_id: str = "",
+        ) -> Callable[[UploadedProxy, bool, str], None]:
             def _on_upload(uploaded: UploadedProxy, is_dup: bool, reason: str) -> None:
                 effective_dup = self.db.record_upload(
                     video_id=video_id,
@@ -288,6 +293,7 @@ class ApexMatchScanner:
                     is_duplicate=is_dup,
                     remote_name=uploaded.remote_name,
                     reason=reason,
+                    scan_run_id=scan_run_id,
                 )
                 transfer["uploaded_bytes"] += uploaded.file_size_bytes
                 transfer["upload_count"] += 1
@@ -301,6 +307,7 @@ class ApexMatchScanner:
         chunks_count = 0
         reused_chunks = 0
         coarse_strategy = (self.config.proxy.coarse_strategy or "cloud").strip().lower()
+        coarse_run_id = uuid4().hex
 
         if stage != "fine" and coarse_strategy == "hybrid":
             from .hybrid_coarse import propose_hybrid_candidates
@@ -308,18 +315,38 @@ class ApexMatchScanner:
             self._log(
                 f"[Stage 1 · 混合粗扫] 正在本地提取低清全画面 + 高清 HUD 局部 + 音频变化 ({video_path.name})..."
             )
+            hybrid_params = {
+                "pad_before": self.config.proxy.fine_pad_before_sec,
+                "pad_after": self.config.proxy.fine_pad_after_sec,
+                "merge_gap": self.config.proxy.merge_gap_sec,
+                "max_interval_sec": 75.0,
+            }
             proposal = propose_hybrid_candidates(
                 video_path,
                 meta=meta,
-                pad_before=self.config.proxy.fine_pad_before_sec,
-                pad_after=self.config.proxy.fine_pad_after_sec,
-                merge_gap=self.config.proxy.merge_gap_sec,
+                **hybrid_params,
             )
             self._log(
                 f"  -> 音频候选 {len(proposal.audio_candidates)} / HUD局部 {len(proposal.hud_candidates)} / "
                 f"低清动态 {len(proposal.visual_candidates)} -> 并集合并 {len(proposal.merged_intervals)} 段（0 云端上传）"
             )
-            store_windows(self.db, video_id, proposal.merged_intervals, reset=force)
+            store_windows(
+                self.db,
+                video_id,
+                proposal.merged_intervals,
+                reset=force,
+                source_strategy="hybrid",
+                coarse_run_id=coarse_run_id,
+            )
+            record_coarse_batch(
+                self.db,
+                run_id=coarse_run_id,
+                video_id=video_id,
+                file_hash=file_hash,
+                strategy="hybrid",
+                intervals=proposal.merged_intervals,
+                params=hybrid_params,
+            )
         elif stage != "fine":
             if force:
                 self.db.clear_coarse_chunks(file_hash, coarse_signature=coarse_signature)
@@ -410,7 +437,7 @@ class ApexMatchScanner:
                     user_prompt=build_coarse_user_prompt(chunk.duration_sec, chunk.index),
                     response_model=CoarseScanResult,
                     on_invalid_usage=lambda u: record_failed("stage1_coarse", u),
-                    on_upload=make_upload_cb("stage1_coarse", chunk.path.name),
+                    on_upload=make_upload_cb("stage1_coarse", chunk.path.name, scan_run_id=coarse_run_id),
                     model=self.config.gemini.coarse_model,
                     thinking_level=self.config.gemini.coarse_thinking_level,
                     processing_mode=self.config.gemini.coarse_processing,
@@ -459,7 +486,29 @@ class ApexMatchScanner:
                 pad_after=self.config.proxy.fine_pad_after_sec,
                 merge_gap=self.config.proxy.merge_gap_sec,
             )
-            store_windows(self.db, video_id, merged, reset=force)
+            store_windows(
+                self.db,
+                video_id,
+                merged,
+                reset=force,
+                source_strategy="cloud",
+                coarse_run_id=coarse_run_id,
+            )
+            record_coarse_batch(
+                self.db,
+                run_id=coarse_run_id,
+                video_id=video_id,
+                file_hash=file_hash,
+                strategy="cloud",
+                intervals=merged,
+                params={
+                    "pad_before": self.config.proxy.fine_pad_before_sec,
+                    "pad_after": self.config.proxy.fine_pad_after_sec,
+                    "merge_gap": self.config.proxy.merge_gap_sec,
+                    "coarse_fps": self.config.proxy.coarse_fps,
+                    "coarse_model": self.config.gemini.coarse_model,
+                },
+            )
 
         windows = windows_for(self.db, video_id)
         if window_ids and not window_ids.issubset({w["id"] for w in windows}):
@@ -526,7 +575,11 @@ class ApexMatchScanner:
                 user_prompt=build_fine_user_prompt(clip_dur, interval.hint),
                 response_model=FineScanResult,
                 on_invalid_usage=lambda u: record_failed("stage2_fine", u),
-                on_upload=make_upload_cb("stage2_fine", fine_proxy_path.name),
+                on_upload=make_upload_cb(
+                    "stage2_fine",
+                    fine_proxy_path.name,
+                    scan_run_id=str(window.get("coarse_run_id") or ""),
+                ),
                 model=self.config.gemini.fine_model,
                 thinking_level=self.config.gemini.fine_thinking_level,
                 processing_mode="static",

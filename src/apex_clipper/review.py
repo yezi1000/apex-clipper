@@ -389,8 +389,8 @@ class ReviewLibrary:
                         (video["id"],),
                     )
                     conn.execute(
-                        """INSERT INTO review_windows(video_id,start,end,hint,manual) VALUES (?,?,?,?,1)
-                        ON CONFLICT(video_id,start,end) DO UPDATE SET manual=1,hint=excluded.hint,pending=1""",
+                        """INSERT INTO review_windows(video_id,start,end,hint,manual,source_strategy) VALUES (?,?,?,?,1,'manual')
+                        ON CONFLICT(video_id,start,end) DO UPDATE SET manual=1,source_strategy='manual',hint=excluded.hint,pending=1""",
                         (video["id"], rec["start_sec"], rec["end_sec"], title),
                     )
                     w_row = conn.execute(

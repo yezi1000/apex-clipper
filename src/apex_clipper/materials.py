@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS coarse_runs(video_id INTEGER PRIMARY KEY REFERENCES s
 CREATE TABLE IF NOT EXISTS review_windows(
  id INTEGER PRIMARY KEY AUTOINCREMENT, video_id INTEGER NOT NULL REFERENCES source_videos(id),
  start REAL NOT NULL, end REAL NOT NULL, hint TEXT NOT NULL, manual INTEGER NOT NULL DEFAULT 0,
+ source_strategy TEXT NOT NULL DEFAULT '', coarse_run_id TEXT NOT NULL DEFAULT '',
  result TEXT, pending INTEGER NOT NULL DEFAULT 1,
  raw_result TEXT, rule_result TEXT,
  model TEXT NOT NULL DEFAULT '', prompt_version TEXT NOT NULL DEFAULT '',
@@ -22,6 +23,17 @@ CREATE TABLE IF NOT EXISTS review_windows(
  analyzed_at TEXT NOT NULL DEFAULT '',
  UNIQUE(video_id,start,end)
 );
+CREATE TABLE IF NOT EXISTS coarse_scan_batches(
+ run_id TEXT PRIMARY KEY,
+ video_id INTEGER NOT NULL REFERENCES source_videos(id) ON DELETE CASCADE,
+ file_hash TEXT NOT NULL,
+ strategy TEXT NOT NULL,
+ params_json TEXT NOT NULL DEFAULT '{}',
+ windows_json TEXT NOT NULL DEFAULT '[]',
+ created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_coarse_batches_lookup
+ ON coarse_scan_batches(file_hash, strategy, created_at);
 CREATE TABLE IF NOT EXISTS window_events(
  id INTEGER PRIMARY KEY AUTOINCREMENT,
  window_id INTEGER NOT NULL REFERENCES review_windows(id) ON DELETE CASCADE,
@@ -78,6 +90,7 @@ CREATE TABLE IF NOT EXISTS scan_uploads(
  is_duplicate INTEGER NOT NULL DEFAULT 0,
  remote_name TEXT NOT NULL DEFAULT '',
  reason TEXT NOT NULL DEFAULT 'initial',
+ scan_run_id TEXT NOT NULL DEFAULT '',
  recorded_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_scan_uploads_video ON scan_uploads(video_id);
@@ -196,7 +209,15 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def store_windows(db, video_id, intervals, *, reset=False):
+def store_windows(
+    db,
+    video_id,
+    intervals,
+    *,
+    reset=False,
+    source_strategy: str = "",
+    coarse_run_id: str = "",
+):
     with db._connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("INSERT OR IGNORE INTO coarse_runs VALUES (?)", (video_id,))
@@ -205,10 +226,14 @@ def store_windows(db, video_id, intervals, *, reset=False):
             start, end = round(iv.start_sec, 3), round(iv.end_sec, 3)
             bounds.add((start, end))
             conn.execute(
-                """INSERT INTO review_windows(video_id,start,end,hint) VALUES (?,?,?,?)
-                ON CONFLICT(video_id,start,end) DO UPDATE SET hint=excluded.hint,
-                pending=CASE WHEN ? THEN 1 ELSE pending END""",
-                (video_id, start, end, iv.hint, reset),
+                """INSERT INTO review_windows(video_id,start,end,hint,source_strategy,coarse_run_id)
+                VALUES (?,?,?,?,?,?)
+                ON CONFLICT(video_id,start,end) DO UPDATE SET
+                    hint=excluded.hint,
+                    source_strategy=CASE WHEN excluded.source_strategy != '' THEN excluded.source_strategy ELSE review_windows.source_strategy END,
+                    coarse_run_id=CASE WHEN excluded.coarse_run_id != '' THEN excluded.coarse_run_id ELSE review_windows.coarse_run_id END,
+                    pending=CASE WHEN ? THEN 1 ELSE pending END""",
+                (video_id, start, end, iv.hint, source_strategy, coarse_run_id, reset),
             )
         deleted_any = False
         for row in conn.execute(
@@ -225,6 +250,39 @@ def store_windows(db, video_id, intervals, *, reset=False):
         )
         if deleted_any:
             sync_video_assets_conn(conn, int(video_id))
+
+
+def record_coarse_batch(
+    db,
+    *,
+    run_id: str,
+    video_id: int,
+    file_hash: str,
+    strategy: str,
+    intervals,
+    params: Optional[dict] = None,
+) -> None:
+    """Persist an immutable snapshot of one coarse scan batch (strategy + windows + params)."""
+    win_list = [
+        {"start": round(float(iv.start_sec), 3), "end": round(float(iv.end_sec), 3), "hint": iv.hint}
+        for iv in intervals
+    ]
+    with db._connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            """INSERT OR REPLACE INTO coarse_scan_batches(
+                run_id, video_id, file_hash, strategy, params_json, windows_json, created_at
+            ) VALUES (?,?,?,?,?,?,?)""",
+            (
+                run_id,
+                int(video_id),
+                file_hash,
+                strategy,
+                json.dumps(params or {}, ensure_ascii=False, sort_keys=True),
+                json.dumps(win_list, ensure_ascii=False),
+                _now_iso(),
+            ),
+        )
 
 
 def windows_for(db, video_id):
@@ -811,22 +869,51 @@ def sync_video_assets_conn(conn, video_id: int, *, threshold: float = 5.5) -> in
 
 
 def migrate_review_assets_if_needed(conn, *, threshold: float = 5.5) -> bool:
-    """One-time lossless migration populating review_assets for existing databases."""
-    row = conn.execute(
+    """One-time lossless migration populating/backfilling review_assets (v2 backfills kill event_type)."""
+    v2_row = conn.execute(
+        "SELECT value FROM schema_meta WHERE key = 'review_assets_v2'"
+    ).fetchone()
+    if v2_row is not None and v2_row["value"] == "1":
+        return False
+
+    v1_row = conn.execute(
         "SELECT value FROM schema_meta WHERE key = 'review_assets_v1'"
     ).fetchone()
-    if row is not None and row["value"] == "1":
-        return False
-    video_ids = [
-        int(r["id"])
-        for r in conn.execute(
-            "SELECT id FROM source_videos WHERE file_path IS NOT NULL ORDER BY id"
-        ).fetchall()
-    ]
+    already_v1 = v1_row is not None and v1_row["value"] == "1"
+
+    if already_v1:
+        # Backfill only videos backed by persisted windows or highlights so synthetic direct-seeded
+        # review_assets without source windows are untouched.
+        video_ids = [
+            int(r["id"])
+            for r in conn.execute(
+                """
+                SELECT DISTINCT sv.id
+                FROM source_videos sv
+                WHERE sv.file_path IS NOT NULL
+                  AND (
+                      EXISTS (SELECT 1 FROM review_windows rw WHERE rw.video_id = sv.id)
+                      OR EXISTS (SELECT 1 FROM highlights h WHERE h.video_id = sv.id)
+                  )
+                ORDER BY sv.id
+                """
+            ).fetchall()
+        ]
+    else:
+        video_ids = [
+            int(r["id"])
+            for r in conn.execute(
+                "SELECT id FROM source_videos WHERE file_path IS NOT NULL ORDER BY id"
+            ).fetchall()
+        ]
+
     for vid in video_ids:
         sync_video_assets_conn(conn, vid, threshold=threshold)
     conn.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('review_assets_v1', '1')"
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('review_assets_v2', '1')"
     )
     return True
 

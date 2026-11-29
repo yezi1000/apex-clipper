@@ -23,7 +23,7 @@ from apex_clipper.database import HighlightDatabase
 from apex_clipper.ffmpeg_utils import compute_fast_file_hash, probe_video
 from apex_clipper.gemini_client import GeminiVideoAnalyzer
 from apex_clipper.hybrid_coarse import benchmark_local_hybrid_against_db
-from apex_clipper.materials import save_analysis, store_windows
+from apex_clipper.materials import record_coarse_batch, save_analysis, store_windows
 from apex_clipper.review import ReviewLibrary
 from apex_clipper.scanner import MergedInterval
 from apex_clipper.schemas import FineScanResult, HudCheck, ObservedKill
@@ -427,7 +427,29 @@ def test_p2_hybrid_eval_measures_new_recall_and_scopes_upload_traffic(tmp_path: 
     assert offline["hybrid"]["window_coverage_rate"] == 1.0
     assert len(offline["delta"]["newly_covered_by_hybrid"]) == 1
 
-    # Add a 2 MB measured upload strictly for bench_vod -> must show measured 2.0 MB, NOT 502 MB!
+    # Legacy untagged upload (scan_run_id="") without a coarse batch must fall back to estimated
+    db.record_upload(
+        video_id=vid,
+        video_name="bench_vod.mp4",
+        file_hash=bench_hash,
+        stage="stage1_coarse",
+        proxy_key="legacy_chunk_000.mp4",
+        proxy_path="legacy_chunk_000.mp4",
+        bytes_uploaded=7 * 1024 * 1024,
+    )
+    offline_legacy = benchmark_local_hybrid_against_db(db, cases_path, run_fine=False)
+    assert offline_legacy["cloud"]["upload_source"] == "estimated"
+
+    # Register an explicit cloud batch run_id and a 2 MB measured upload for that exact batch
+    # -> must show measured 2.0 MB, NOT 502 MB and NOT 9 MB!
+    record_coarse_batch(
+        db,
+        run_id="cloud_eval_run_1",
+        video_id=vid,
+        file_hash=bench_hash,
+        strategy="cloud",
+        intervals=[],
+    )
     db.record_upload(
         video_id=vid,
         video_name="bench_vod.mp4",
@@ -436,6 +458,7 @@ def test_p2_hybrid_eval_measures_new_recall_and_scopes_upload_traffic(tmp_path: 
         proxy_key="chunk_000.mp4",
         proxy_path="chunk_000.mp4",
         bytes_uploaded=2 * 1024 * 1024,
+        scan_run_id="cloud_eval_run_1",
     )
     offline2 = benchmark_local_hybrid_against_db(db, cases_path, run_fine=False)
     assert offline2["cloud"]["upload_source"] == "measured"

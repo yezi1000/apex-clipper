@@ -821,6 +821,14 @@ def cmd_eval_coarse(
         t.add_row("每局估算人工审核", f"{c['est_review_minutes_per_match']:.2f} min", f"{h['est_review_minutes_per_match']:.2f} min")
         console.print(t)
     console.print(f"默认模式结论：[bold]{comp['recommended_default']}[/bold] — {comp['rationale']}")
+    if comp.get("skipped_cases") or comp.get("missing_sources"):
+        console.print(
+            f"[yellow]已跳过样本: {len(comp.get('skipped_cases', []))} 条"
+            f"（缺失/指纹不符原片 {len(comp.get('missing_sources', []))} 个），"
+            f"有效参与评测: {comp.get('evaluated_videos', 0)} 局 / {comp.get('evaluated_cases', 0)} 条[/yellow]"
+        )
+    for warn in comp.get("baseline_warnings") or []:
+        console.print(f"[dim]提示：{warn}[/dim]")
     if output:
         output.resolve().write_text(json.dumps(comp, ensure_ascii=False, indent=2), encoding="utf-8")
 

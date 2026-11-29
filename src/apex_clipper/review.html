@@ -1264,7 +1264,7 @@
     // ---------- In-player Annotation Panel (TODO #4) ----------
 
     function inferCandidateModelSpec(m) {
-      if (!m) return { multi: false, attr: "player", eventType: "knock", weapon: "" };
+      if (!m) return { multi: false, attr: "player", eventType: "knock", weapon: "", peakSec: null };
       const attr = m.uncertain ? "uncertain" : "player";
       if (m.kind === "kill") {
         const evType =
@@ -1278,6 +1278,7 @@
           attr,
           eventType: evType,
           weapon: m.record?.weapons?.[0] || "",
+          peakSec: m.record?.peak_moment_sec ?? null,
         };
       }
       const kills = (m.record?.kills || []).filter(
@@ -1289,6 +1290,7 @@
           attr,
           eventType: kills[0].event_type,
           weapon: kills[0].weapon || m.record?.weapons?.[0] || "",
+          peakSec: kills[0].time_sec ?? m.record?.peak_moment_sec ?? null,
         };
       }
       if (kills.length > 1) {
@@ -1298,6 +1300,7 @@
           events: kills,
           eventType: kills[0].event_type,
           weapon: kills[0].weapon || m.record?.weapons?.[0] || "",
+          peakSec: kills[0].time_sec ?? m.record?.peak_moment_sec ?? null,
         };
       }
       return {
@@ -1305,6 +1308,7 @@
         attr,
         eventType: m.record?.knock_count > 0 ? "knock" : "none",
         weapon: m.record?.weapons?.[0] || "",
+        peakSec: m.record?.peak_moment_sec ?? null,
       };
     }
 
@@ -1357,22 +1361,24 @@
             (m.rule_reason ? " · " + m.rule_reason : "")
           : "当前暂停于原片 " + sec(nowT) + "s（整局任意位置均可直接标注漏检）";
 
+        const spec = onCandidate ? inferCandidateModelSpec(m) : null;
+        const peakDef = onCandidate
+          ? (!spec.multi && spec.peakSec != null ? spec.peakSec : m.record.peak_moment_sec)
+          : nowT;
         const startDef = onCandidate
-          ? m.record.start_sec
+          ? Math.min(m.record.start_sec, peakDef)
           : Math.max(0, nowT - 3.5);
-        const peakDef = onCandidate ? m.record.peak_moment_sec : nowT;
         const endDef = onCandidate
-          ? m.record.end_sec
+          ? Math.max(m.record.end_sec, peakDef)
           : Math.min(dur, nowT + 2.0);
         el("annStart").value = sec(startDef);
         el("annPeak").value = sec(peakDef);
         el("annEnd").value = sec(endDef);
-        el("annWeapon").value = onCandidate ? m.record.weapons?.[0] || "" : "";
+        el("annWeapon").value = onCandidate ? spec.weapon || m.record.weapons?.[0] || "" : "";
         el("annNote").value = "";
         el("annUndo").hidden = true;
 
         if (onCandidate) {
-          const spec = inferCandidateModelSpec(m);
           const inheritedEv =
             spec.eventType === "elimination" || spec.eventType === "knock"
               ? spec.eventType
@@ -1393,6 +1399,15 @@
               quickSaveAnnotation("rule_over_rejected", "player", inheritedEv, false),
             ),
             btn("确认模型正确", async () => {
+              const applyPeakWithSafeBounds = (peakVal) => {
+                if (peakVal == null || !Number.isFinite(Number(peakVal))) return;
+                const p = Math.max(0, Math.min(dur, Number(peakVal)));
+                el("annPeak").value = sec(p);
+                if (Number(el("annStart").value) > p)
+                  el("annStart").value = sec(Math.max(0, p - 3.5));
+                if (Number(el("annEnd").value) < p)
+                  el("annEnd").value = sec(Math.min(dur, p + 2.0));
+              };
               if (spec.multi) {
                 el("annCaseType").value = "confirm_correct";
                 el("annAttr").value = spec.attr;
@@ -1414,7 +1429,7 @@
                   const chosen = spec.events[Number(picker.value)];
                   if (!chosen) return;
                   el("annEvent").value = chosen.event_type;
-                  el("annPeak").value = sec(chosen.time_sec);
+                  applyPeakWithSafeBounds(chosen.time_sec);
                   if (chosen.weapon) el("annWeapon").value = chosen.weapon;
                 };
                 picker.onchange = applyPicked;
@@ -1426,6 +1441,7 @@
                 msg("该候选包含多个事件，请在面板中选择目标事件后点击「保存标注」");
                 return;
               }
+              applyPeakWithSafeBounds(spec.peakSec);
               if (spec.weapon) el("annWeapon").value = spec.weapon;
               await quickSaveAnnotation(
                 "confirm_correct",

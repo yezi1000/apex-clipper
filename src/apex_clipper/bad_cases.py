@@ -601,6 +601,56 @@ def replay_bad_cases_rules(
     }
 
 
+def _resolve_verified_replay_proxy(
+    case: dict[str, Any],
+    config: AppConfig,
+    *,
+    cache_dir: Path,
+    db: Optional[HighlightDatabase] = None,
+) -> tuple[Optional[Path], str, float, float, Optional[str]]:
+    """
+    Shared replay media resolver for BOTH online API replay and zero-API bridge manifest:
+    1) If exported offline clip_path exists, verify clip_hash and reuse it directly (even if full VOD was deleted).
+    2) Otherwise verify full source_video against video_hash and cut/reuse fine proxy.
+    Returns (proxy_path, cache_identity_key, window_start, window_end, error_reason).
+    """
+    clip_raw = str(case.get("clip_path") or "").strip()
+    clip_path = Path(clip_raw) if clip_raw else None
+    if clip_path is not None and clip_path.is_file():
+        expected_clip_hash = str(case.get("clip_hash") or "").strip()
+        actual_clip_hash = compute_fast_file_hash(clip_path)
+        if expected_clip_hash and actual_clip_hash != expected_clip_hash:
+            return (
+                None,
+                "",
+                0.0,
+                0.0,
+                f"离线切片指纹不匹配（期望 {expected_clip_hash}，实际 {actual_clip_hash}）",
+            )
+        ws, we = _case_replay_window(case)
+        return clip_path.resolve(), f"clip:{actual_clip_hash}", ws, we, None
+
+    verified_src, verified_hash, err = _resolve_verified_source_video(case, db=db)
+    if verified_src is None:
+        return None, "", 0.0, 0.0, err or "找不到匹配原片"
+
+    meta = probe_video(verified_src)
+    ws, we = _case_replay_window(case, meta.duration_sec)
+    proxy_path = cut_fine_proxy(
+        video_path=verified_src,
+        meta=meta,
+        start_sec=ws,
+        end_sec=we,
+        output_path=cache_dir / verified_hash / f"replay_{int(ws)}_{int(we)}.mp4",
+        cache=True,
+        target_height=config.proxy.fine_height,
+        target_fps=config.proxy.fine_fps,
+        audio_bitrate=config.proxy.fine_audio_bitrate,
+        crf=config.proxy.fine_crf,
+    )
+    return proxy_path.resolve(), verified_hash, ws, we, None
+
+
 def replay_bad_cases_windows(
     cases_bundle_or_path: dict[str, Any] | str | Path,
     config: AppConfig,
@@ -611,7 +661,7 @@ def replay_bad_cases_windows(
     time_tolerance_sec: float = 2.0,
     progress_cb: Optional[Callable[[str], None]] = None,
 ) -> dict[str, Any]:
-    """Targeted window replay: rerun ONLY the affected video intervals after verifying file hashes."""
+    """Targeted window replay: rerun ONLY the affected video intervals after verifying clip/source hashes."""
     log = progress_cb or (lambda m: None)
     bundle = (
         json.loads(Path(cases_bundle_or_path).read_text(encoding="utf-8"))
@@ -622,7 +672,7 @@ def replay_bad_cases_windows(
     cache_dir = config.resolve_path(config.library.cache_dir) / "bad_case_replay"
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    # Deduplicate windows by (verified_hash, start, end) so multiple cases in one fight run once
+    # Deduplicate windows by (identity_key, start, end) so multiple cases in one fight run once
     window_eval_cache: dict[tuple[str, float, float], AttributionEvaluation] = {}
     rerun_windows = 0
     total_in_tok = 0
@@ -635,66 +685,29 @@ def replay_bad_cases_windows(
     for case in bundle.get("cases", []):
         diag = diagnose_case_stage(case, time_tolerance_sec=time_tolerance_sec)
 
-        clip_raw = str(case.get("clip_path") or "").strip()
-        clip_path = Path(clip_raw) if clip_raw else None
-        proxy_path: Optional[Path] = None
-        ws: float = 0.0
-        we: float = 0.0
-        cache_key: tuple[str, float, float]
-
-        if clip_path is not None and clip_path.is_file():
-            expected_clip_hash = str(case.get("clip_hash") or "").strip()
-            actual_clip_hash = compute_fast_file_hash(clip_path)
-            if expected_clip_hash and actual_clip_hash != expected_clip_hash:
-                counts["skipped"] += 1
-                results.append(
-                    {
-                        "case_id": case["case_id"],
-                        "video_name": case["video_name"],
-                        "case_type": case["human_expected"]["case_type"],
-                        "status": "skipped",
-                        "missing_source": True,
-                        "diagnosis": diag,
-                        "detail": f"离线切片指纹不匹配（期望 {expected_clip_hash}，实际 {actual_clip_hash}）",
-                    }
-                )
-                continue
-            ws, we = _case_replay_window(case)
-            clip_dur = max(0.5, we - ws)
-            proxy_path = clip_path.resolve()
-            cache_key = (f"clip:{actual_clip_hash}", ws, we)
-        else:
-            verified_src, verified_hash, err = _resolve_verified_source_video(case, db=db)
-            if verified_src is None:
-                counts["skipped"] += 1
-                results.append(
-                    {
-                        "case_id": case["case_id"],
-                        "video_name": case["video_name"],
-                        "case_type": case["human_expected"]["case_type"],
-                        "status": "skipped",
-                        "missing_source": True,
-                        "diagnosis": diag,
-                        "detail": err or "找不到匹配原片",
-                    }
-                )
-                continue
-            meta = probe_video(verified_src)
-            ws, we = _case_replay_window(case, meta.duration_sec)
-            clip_dur = max(0.5, we - ws)
-            cache_key = (verified_hash, ws, we)
-            proxy_path = cut_fine_proxy(
-                video_path=verified_src,
-                meta=meta,
-                start_sec=ws,
-                end_sec=we,
-                output_path=cache_dir / verified_hash / f"replay_{int(ws)}_{int(we)}.mp4",
-                cache=True,
-                target_height=config.proxy.fine_height,
-                target_fps=config.proxy.fine_fps,
-                audio_bitrate=config.proxy.fine_audio_bitrate,
-                crf=config.proxy.fine_crf,
+        proxy_path, media_key, ws, we, err = _resolve_verified_replay_proxy(
+            case,
+            config,
+            cache_dir=cache_dir,
+            db=db,
+        )
+        if proxy_path is None:
+            counts["skipped"] += 1
+            results.append(
+                {
+                    "case_id": case["case_id"],
+                    "video_name": case["video_name"],
+                    "case_type": case["human_expected"]["case_type"],
+                    "status": "skipped",
+                    "missing_source": True,
+                    "diagnosis": diag,
+                    "detail": err or "找不到匹配原片",
+                }
             )
+            continue
+
+        clip_dur = max(0.5, we - ws)
+        cache_key = (media_key, ws, we)
 
         if cache_key not in window_eval_cache:
             coarse_hint = _case_coarse_hint(case)
@@ -767,7 +780,7 @@ def prepare_replay_manifest(
     *,
     db: Optional[HighlightDatabase] = None,
 ) -> dict[str, Any]:
-    """Prepare a targeted zero-API replay manifest containing ONLY verified affected bad-case windows."""
+    """Prepare a targeted zero-API replay manifest reusing verified offline clips or verified source VODs."""
     bundle = (
         json.loads(Path(cases_bundle_or_path).read_text(encoding="utf-8"))
         if isinstance(cases_bundle_or_path, (str, Path))
@@ -780,8 +793,13 @@ def prepare_replay_manifest(
     skipped_cases: list[dict[str, Any]] = []
 
     for case in bundle.get("cases", []):
-        verified_src, verified_hash, err = _resolve_verified_source_video(case, db=db)
-        if verified_src is None:
+        proxy_path, media_key, ws, we, err = _resolve_verified_replay_proxy(
+            case,
+            config,
+            cache_dir=cache_dir,
+            db=db,
+        )
+        if proxy_path is None:
             skipped_cases.append(
                 {
                     "case_id": case["case_id"],
@@ -790,34 +808,20 @@ def prepare_replay_manifest(
                 }
             )
             continue
-        meta = probe_video(verified_src)
-        ws, we = _case_replay_window(case, meta.duration_sec)
-        key = (verified_hash, ws, we)
+        key = (media_key, ws, we)
         if key in seen:
             continue
         seen.add(key)
-        proxy_path = cut_fine_proxy(
-            video_path=verified_src,
-            meta=meta,
-            start_sec=ws,
-            end_sec=we,
-            output_path=cache_dir / verified_hash / f"replay_{int(ws)}_{int(we)}.mp4",
-            cache=True,
-            target_height=config.proxy.fine_height,
-            target_fps=config.proxy.fine_fps,
-            audio_bitrate=config.proxy.fine_audio_bitrate,
-            crf=config.proxy.fine_crf,
-        )
         coarse_hint = _case_coarse_hint(case)
         tasks.append(
             {
                 "case_id": case["case_id"],
-                "video_hash": verified_hash,
+                "video_hash": str(case.get("video_hash") or media_key),
                 "video_name": case["video_name"],
                 "start_sec": ws,
                 "end_sec": we,
                 "coarse_hint": coarse_hint,
-                "proxy_path": str(proxy_path.resolve()),
+                "proxy_path": str(proxy_path),
                 "user_prompt": build_fine_user_prompt(max(0.5, we - ws), coarse_hint),
             }
         )

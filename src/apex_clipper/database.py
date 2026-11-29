@@ -131,6 +131,8 @@ class HighlightDatabase:
                 conn.execute("ALTER TABLE scan_usage ADD COLUMN response_status TEXT NOT NULL DEFAULT 'unknown'")
             rw_cols = {r["name"] for r in conn.execute("PRAGMA table_info(review_windows)")}
             for col_name, col_ddl in (
+                ("source_strategy", "TEXT NOT NULL DEFAULT ''"),
+                ("coarse_run_id", "TEXT NOT NULL DEFAULT ''"),
                 ("raw_result", "TEXT"),
                 ("rule_result", "TEXT"),
                 ("model", "TEXT NOT NULL DEFAULT ''"),
@@ -141,6 +143,12 @@ class HighlightDatabase:
             ):
                 if col_name not in rw_cols:
                     conn.execute(f"ALTER TABLE review_windows ADD COLUMN {col_name} {col_ddl}")
+            up_cols = {r["name"] for r in conn.execute("PRAGMA table_info(scan_uploads)")}
+            if "scan_run_id" not in up_cols:
+                conn.execute("ALTER TABLE scan_uploads ADD COLUMN scan_run_id TEXT NOT NULL DEFAULT ''")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_scan_uploads_run ON scan_uploads(file_hash, scan_run_id, stage)"
+            )
             ann_cols = {r["name"] for r in conn.execute("PRAGMA table_info(review_annotations)")}
             if "window_hint" not in ann_cols:
                 conn.execute("ALTER TABLE review_annotations ADD COLUMN window_hint TEXT NOT NULL DEFAULT ''")
@@ -469,6 +477,7 @@ class HighlightDatabase:
         is_duplicate: bool = False,
         remote_name: str = "",
         reason: str = "initial",
+        scan_run_id: str = "",
     ) -> bool:
         now = _utc_now_iso()
         with self._connect() as conn:
@@ -492,8 +501,8 @@ class HighlightDatabase:
                 """
                 INSERT INTO scan_uploads (
                     video_id, video_name, file_hash, stage, proxy_key, proxy_path,
-                    bytes_uploaded, is_duplicate, remote_name, reason, recorded_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    bytes_uploaded, is_duplicate, remote_name, reason, scan_run_id, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     video_id,
@@ -506,6 +515,7 @@ class HighlightDatabase:
                     int(effective_dup),
                     remote_name,
                     effective_reason,
+                    scan_run_id,
                     now,
                 ),
             )

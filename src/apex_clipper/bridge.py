@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
+from uuid import uuid4
 
 from .attribution import evaluate_fine_result
-from .materials import save_analysis, scene_records, store_windows, windows_for
+from .materials import record_coarse_batch, save_analysis, scene_records, store_windows, windows_for
 from .config import AppConfig
 from .database import HighlightDatabase
 from .ffmpeg_utils import (
@@ -209,7 +210,22 @@ def prepare_fine_batch(
 
         video_id = db.upsert_video(file_path=vp, file_hash=file_hash, duration_sec=meta.duration_sec,
                                    width=meta.width,height=meta.height,fps=meta.fps)
-        store_windows(db, video_id, merged, reset=True)
+        batch_run_id = uuid4().hex
+        store_windows(db, video_id, merged, reset=True, source_strategy="cloud", coarse_run_id=batch_run_id)
+        record_coarse_batch(
+            db,
+            run_id=batch_run_id,
+            video_id=video_id,
+            file_hash=file_hash,
+            strategy="cloud",
+            intervals=merged,
+            params={
+                "pad_before": config.proxy.fine_pad_before_sec,
+                "pad_after": config.proxy.fine_pad_after_sec,
+                "merge_gap": config.proxy.merge_gap_sec,
+                "mode": "antigravity_bridge",
+            },
+        )
         fine_dir = cache_dir / file_hash / "fine_v2"
         interval_items: list[dict[str, Any]] = []
         for idx, iv in enumerate(merged):
