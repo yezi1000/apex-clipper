@@ -222,6 +222,7 @@ def prepare_fine_batch(
                 target_height=config.proxy.fine_height,
                 target_fps=target_fps,
                 audio_bitrate=config.proxy.fine_audio_bitrate,
+                crf=config.proxy.fine_crf,
             )
             interval_items.append(
                 {

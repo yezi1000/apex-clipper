@@ -35,7 +35,7 @@ antigravity:
   coarse_model_tier: "flash_lite"
   fine_model_tier: "flash"
   # Antigravity 精析代理默认帧率
-  fine_fps: 4.0
+  fine_fps: 6.0
 
 proxy:
   # 第一阶段粗扫：每块时长（秒）与相邻块重叠时长（避免团战跨块被截断）
@@ -45,10 +45,11 @@ proxy:
   coarse_fps: 1.5
   coarse_audio_bitrate: "48k"
 
-  # 第二阶段精析：只切候选交火片段，提高分辨率与帧率以看清伤害数字/身法/击杀帧
+  # 第二阶段精析：只切候选交火片段，提高分辨率与帧率以看清伤害数字/右上角HUD/Kill Feed
   # 建议：追求极高精准用 6.0，追求性价比用 3.0（可省约一半精析费用）
-  fine_height: 720
+  fine_height: 1080
   fine_fps: 6.0
+  fine_crf: 26
   fine_audio_bitrate: "96k"
   fine_pad_before_sec: 5.0
   fine_pad_after_sec: 4.0

@@ -97,28 +97,73 @@
     }
     #timeline {
       position: relative;
-      height: 34px;
-      margin: 6px 4px;
+      height: 36px;
+      margin: 8px 4px;
       background: linear-gradient(
-        transparent 15px,
-        #495159 15px,
-        #495159 18px,
-        transparent 18px
+        transparent 16px,
+        #495159 16px,
+        #495159 20px,
+        transparent 20px
       );
       cursor: crosshair;
+      user-select: none;
     }
-    #timeline span {
+    #timeline .tl-range {
+      position: absolute;
+      top: 14px;
+      height: 8px;
+      background: rgba(237, 179, 123, 0.28);
+      border-radius: 4px;
+      pointer-events: none;
+    }
+    #timeline .tl-progress {
+      position: absolute;
+      top: 15px;
+      height: 6px;
+      background: rgba(56, 189, 248, 0.65);
+      border-radius: 3px;
+      pointer-events: none;
+    }
+    #timeline .mark {
       position: absolute;
       top: 1px;
       transform: translateX(-50%);
       font:
-        12px/29px "Segoe UI",
+        12px/28px "Segoe UI",
         sans-serif;
       color: #f3b477;
       background: #272623;
       padding: 0 4px;
       border-radius: 3px;
       border-bottom: 2px solid #edb37b;
+      pointer-events: none;
+      z-index: 2;
+    }
+    #timeline .playhead {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 2px;
+      transform: translateX(-50%);
+      background: #38bdf8;
+      box-shadow: 0 0 6px rgba(56, 189, 248, 0.9);
+      pointer-events: none;
+      z-index: 4;
+    }
+    #timeline .playhead::before {
+      content: "";
+      position: absolute;
+      top: -2px;
+      left: 50%;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #e0f2fe;
+      border: 2px solid #38bdf8;
+      transform: translateX(-50%);
+    }
+    #timeline .playhead.out {
+      opacity: 0.35;
     }
     video {
       width: 100%;
@@ -173,7 +218,44 @@
       cursor: pointer;
     }
     .title {
-      margin: 10px 0;
+      margin: 10px 0 4px;
+    }
+    #meta {
+      margin: 0 0 8px;
+      color: #b3bfc8;
+      font-size: 13px;
+      min-height: 1.4em;
+    }
+    .card-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .score {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-size: 12px;
+      font-weight: 700;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .score-S {
+      background: #b91c1c;
+      color: #fff;
+    }
+    .score-A {
+      background: #b45309;
+      color: #fff;
+    }
+    .score-B {
+      background: #0369a1;
+      color: #fff;
+    }
+    .score-C {
+      background: #3f4752;
+      color: #e2e8f0;
     }
     @media (max-width: 960px) {
       main {
@@ -243,10 +325,12 @@
     </aside>
     <section>
       <h2 id="title" class="title">选择素材或录像</h2>
+      <p id="meta"></p>
       <video id="player" controls preload="metadata"></video>
       <div id="timeline" aria-label="片段时间轴"></div>
       <div class="row">
-        <button id="replay">爆点前重播</button
+        <button id="replay">从入点重播</button
+        ><button id="replayPeak">爆点前 3 秒</button
         ><label
           ><input id="loopBounds" type="checkbox" checked />到出点暂停</label
         ><button id="compat">兼容预览 · 30 秒</button><small id="clock"></small>
@@ -306,8 +390,35 @@
       last = null,
       visible = [],
       seekTo = 0,
+      autoPlayPending = false,
       busy = false;
     const names = { kill: "逐杀", scene: "整波", manual: "手动" };
+    function scoreTier(s) {
+      if (s >= 9.0) return "S";
+      if (s >= 8.0) return "A";
+      if (s >= 6.8) return "B";
+      return "C";
+    }
+    function scoreBadge(score) {
+      const n = Number(score || 0);
+      if (!(n > 0)) return null;
+      const tier = scoreTier(n);
+      const b = node("span", tier + " " + n.toFixed(1));
+      b.className = "score score-" + tier;
+      return b;
+    }
+    function recordMeta(r) {
+      if (!r) return "";
+      const parts = [];
+      if (Number(r.score || 0) > 0)
+        parts.push(scoreTier(r.score) + " 级 · " + Number(r.score).toFixed(1) + " 分");
+      if (r.category) parts.push(r.category);
+      if (r.legend && r.legend !== "未知") parts.push(r.legend);
+      if (r.weapons?.length) parts.push(r.weapons.join(" / "));
+      if (r.knock_count) parts.push(r.knock_count + " 倒" + (r.is_squad_wipe ? " ★灭队" : ""));
+      if (r.reason) parts.push(r.reason);
+      return parts.join(" · ");
+    }
     function msg(s) {
       el("note").textContent = s;
     }
@@ -384,11 +495,12 @@
         busy = false;
       }
     }
-    function view(id, t, compat = false) {
+    function view(id, t, compat = false, autoplay = false) {
       if (!id) return;
       const file = "/media/" + id;
+      autoPlayPending = Boolean(autoplay);
       if (compat) {
-        offset = Math.floor(Math.max(0, t - 3));
+        offset = Math.floor(Math.max(0, t));
         seekTo = t - offset;
         player.src = "/preview/" + id + "?start=" + offset;
       } else if (
@@ -399,17 +511,75 @@
         offset = 0;
         seekTo = t;
         player.src = file;
-      } else if (player.readyState) player.currentTime = t;
-      else seekTo = t;
+      } else if (player.readyState) {
+        player.currentTime = t;
+        updatePlayhead();
+        if (autoPlayPending) {
+          autoPlayPending = false;
+          player.play().catch(() => {});
+        }
+      } else seekTo = t;
       activeVideo = id;
     }
     player.onloadedmetadata = () => {
       player.currentTime = Math.min(seekTo, player.duration || seekTo);
+      updatePlayhead();
+      if (autoPlayPending) {
+        autoPlayPending = false;
+        player.play().catch(() => {});
+      }
     };
     player.onerror = () => msg("浏览器无法播放原片，可切换到兼容预览");
-    player.ontimeupdate = () => {
-      const t = player.currentTime + offset;
+    let playheadEl = null,
+      progressEl = null,
+      rafId = 0;
+    function updatePlayhead() {
+      const t = (player.currentTime || 0) + offset;
       el("clock").textContent = sec(t) + " 秒 · 原片时间";
+      if (!playheadEl) return;
+      const span = Math.max(0.001, regionEnd - regionStart);
+      const rawPct = (100 * (t - regionStart)) / span;
+      const clamped = Math.max(0, Math.min(100, rawPct));
+      playheadEl.style.left = clamped + "%";
+      playheadEl.classList.toggle("out", rawPct < 0 || rawPct > 100);
+      if (progressEl) {
+        const startPct = Math.max(
+          0,
+          Math.min(100, (100 * (bounds().start - regionStart)) / span),
+        );
+        const left = Math.min(startPct, clamped);
+        progressEl.style.left = left + "%";
+        progressEl.style.width = Math.max(0, clamped - left) + "%";
+      }
+    }
+    function tickPlayhead() {
+      updatePlayhead();
+      if (!player.paused && !player.ended) {
+        const t = (player.currentTime || 0) + offset;
+        if (el("loopBounds").checked && t >= Number(el("end").value)) {
+          player.pause();
+          rafId = 0;
+          return;
+        }
+        rafId = requestAnimationFrame(tickPlayhead);
+      } else {
+        rafId = 0;
+      }
+    }
+    player.onplay = () => {
+      if (!rafId) rafId = requestAnimationFrame(tickPlayhead);
+    };
+    player.onpause = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      updatePlayhead();
+    };
+    player.onseeked = updatePlayhead;
+    player.ontimeupdate = () => {
+      updatePlayhead();
+      const t = player.currentTime + offset;
       if (
         !player.paused &&
         el("loopBounds").checked &&
@@ -425,16 +595,30 @@
       const b = bounds();
       regionStart = Math.max(0, b.start - 2);
       regionEnd = Math.max(regionStart + 0.5, b.end + 2);
+      const span = regionEnd - regionStart;
+      const range = node("div", "");
+      range.className = "tl-range";
+      const sPct = Math.max(0, Math.min(100, (100 * (b.start - regionStart)) / span));
+      const ePct = Math.max(sPct, Math.min(100, (100 * (b.end - regionStart)) / span));
+      range.style.left = sPct + "%";
+      range.style.width = ePct - sPct + "%";
+      progressEl = node("div", "");
+      progressEl.className = "tl-progress";
+      playheadEl = node("div", "");
+      playheadEl.className = "playhead";
+      bar.append(range, progressEl);
       for (const [k, t] of [
         ["入", b.start],
         ["爆", b.peak],
         ["出", b.end],
       ]) {
         const mark = node("span", k);
-        mark.style.left =
-          (100 * (t - regionStart)) / (regionEnd - regionStart) + "%";
+        mark.className = "mark";
+        mark.style.left = (100 * (t - regionStart)) / span + "%";
         bar.append(mark);
       }
+      bar.append(playheadEl);
+      updatePlayhead();
     }
     el("timeline").onclick = (e) => {
       if (!activeVideo) return;
@@ -444,9 +628,10 @@
         ((regionEnd - regionStart) * (e.clientX - box.left)) / box.width;
       view(activeVideo, t, player.src.includes("/preview/"));
     };
-    function focusRecord(record, id, title) {
+    function focusRecord(record, id, title, autoplay = false) {
       player.pause();
       el("title").textContent = title;
+      el("meta").textContent = recordMeta(record);
       for (const [k, f] of [
         ["start", "start_sec"],
         ["peak", "peak_moment_sec"],
@@ -454,9 +639,9 @@
       ])
         el(k).value = sec(record[f]);
       timeline();
-      view(id, Math.max(record.start_sec, record.peak_moment_sec - 3));
+      view(id, record.start_sec, false, autoplay);
     }
-    function select(m) {
+    function select(m, autoplay = true) {
       if (!m) return;
       editing = null;
       selected = m.key;
@@ -464,6 +649,7 @@
         m.record,
         m.video_id,
         m.record.hook_caption || m.record.category,
+        autoplay,
       );
       msg("");
       draw();
@@ -529,19 +715,25 @@
         pool.filter((m) => m.uncertain).length;
       el("queue").replaceChildren(
         ...visible.map((m) => {
-          const b = btn(m.record.hook_caption || m.record.category, () =>
-            select(m),
-          );
+          const b = btn("", () => select(m, true));
           b.className = "card";
           b.setAttribute("aria-current", !editing && selected === m.key);
+          const head = node("div", "");
+          head.className = "card-head";
+          head.append(node("span", m.record.hook_caption || m.record.category));
+          const badge = scoreBadge(m.record.score);
+          if (badge) head.append(badge);
           b.append(
+            head,
             node(
               "small",
               names[m.kind] +
                 " · " +
                 videoName(m.video_id) +
                 " · " +
-                sec(m.record.peak_moment_sec) +
+                sec(m.record.start_sec) +
+                "-" +
+                sec(m.record.end_sec) +
                 "s" +
                 (m.status === "star" ? " ★" : "") +
                 (m.status === "seen" ? " · 已看" : "") +
@@ -573,6 +765,7 @@
                   },
                   w.video_id,
                   "区间 #" + w.id,
+                  true,
                 );
                 draw();
               },
@@ -601,15 +794,21 @@
                 it.record,
                 it.video_id,
                 "剪辑单 · " + it.record.hook_caption,
+                true,
               );
               draw();
             },
           );
+          const itemScore =
+            Number(it.record.score || 0) > 0
+              ? scoreTier(it.record.score) + " " + Number(it.record.score).toFixed(1) + " · "
+              : "";
           d.append(
             t,
             node(
               "small",
-              videoName(it.video_id) +
+              itemScore +
+                videoName(it.video_id) +
                 " · " +
                 sec(it.record.duration_sec) +
                 "s",
@@ -760,14 +959,20 @@
     click("replay", () => {
       view(
         activeVideo,
+        bounds().start,
+        offset !== 0 || player.src.includes("/preview/"),
+        true,
+      );
+    });
+    click("replayPeak", () => {
+      view(
+        activeVideo,
         Math.max(bounds().start, bounds().peak - 3),
         offset !== 0 || player.src.includes("/preview/"),
+        true,
       );
-      player.play().catch(() => {});
     });
-    click("compat", () =>
-      view(activeVideo, Math.max(bounds().start, bounds().peak - 3), true),
-    );
+    click("compat", () => view(activeVideo, bounds().start, true, true));
     click("save", async () => {
       if (editing) {
         await change("trim", {
@@ -848,7 +1053,7 @@
     };
     safe(async () => {
       await refresh();
-      if (visible.length) select(visible[0]);
+      if (visible.length) select(visible[0], false);
       else if (state.videos.length) {
         el("source").value = state.videos[0].id;
         el("source").onchange();

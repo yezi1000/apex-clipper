@@ -319,6 +319,7 @@ class ApexMatchScanner:
                 target_height=self.config.proxy.fine_height,
                 target_fps=self.config.proxy.fine_fps,
                 audio_bitrate=self.config.proxy.fine_audio_bitrate,
+                crf=self.config.proxy.fine_crf,
             )
 
             self._log(

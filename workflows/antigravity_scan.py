@@ -9,7 +9,7 @@ Usage (invoked via Antigravity `run_workflow` tool):
         "coarse_model": "flash_lite",   # flash_lite | flash | inherit | pro
         "fine_model": "flash",          # flash_lite | flash | inherit | pro
         "coarse_fps": 1.5,
-        "fine_fps": 4.0,
+        "fine_fps": 6.0,
         "min_score": 5.5,
         "max_parallel": 4,
         "force": false,
@@ -92,7 +92,7 @@ else:
 coarse_model = str(args.get("coarse_model", "flash_lite"))
 fine_model = str(args.get("fine_model", "flash"))
 coarse_fps = float(args.get("coarse_fps", 1.5))
-fine_fps = float(args.get("fine_fps", 4.0))
+fine_fps = float(args.get("fine_fps", 6.0))
 min_score = float(args.get("min_score", 5.5))
 max_parallel = int(args.get("max_parallel", 4))
 force = bool(args.get("force", False))
@@ -264,6 +264,7 @@ else:
                 "interval_index": iv["interval_index"],
                 "start_sec": iv["start_sec"],
                 "end_sec": iv["end_sec"],
+                "hud_check": res.get("hud_check"),
                 "highlights": res.get("highlights", []),
                 "events": res.get("events"),
             }

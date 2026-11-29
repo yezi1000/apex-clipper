@@ -245,8 +245,18 @@ def _build_proxy_timecode_filter(fontsize: int = 22) -> str:
     )
 
 
-def _proxy_key(start: float, end: float, height: int, fps: float, bitrate: str) -> str:
-    settings = json.dumps([start, end, height, fps, bitrate])
+def _proxy_key(
+    start: float,
+    end: float,
+    height: int,
+    fps: float,
+    bitrate: str,
+    crf: Optional[int] = None,
+) -> str:
+    payload: list[object] = [start, end, height, fps, bitrate]
+    if crf is not None:
+        payload.append(crf)
+    settings = json.dumps(payload)
     return hashlib.sha256(settings.encode()).hexdigest()[:20]
 
 
@@ -350,19 +360,20 @@ def cut_fine_proxy(
     start_sec: float,
     end_sec: float,
     output_path: Path,
-    target_height: int = 720,
+    target_height: int = 1080,
     target_fps: float = 6.0,
     audio_bitrate: str = "96k",
+    crf: int = 26,
     *,
     cache: bool = False,
 ) -> Path:
-    """Cut a medium-high resolution, higher-FPS proxy clip with burned-in timecode for Stage 2."""
+    """Cut a crisp high-resolution, higher-FPS proxy clip with burned-in timecode for Stage 2."""
     ensure_ffmpeg_available()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     seg_dur = max(0.5, end_sec - start_sec)
 
     if cache:
-        key = _proxy_key(start_sec, end_sec, target_height, target_fps, audio_bitrate)
+        key = _proxy_key(start_sec, end_sec, target_height, target_fps, audio_bitrate, crf=crf)
         output_path = output_path.with_name(f"{output_path.stem}_{key}.mp4")
         if output_path.is_file():
             return output_path
@@ -387,7 +398,7 @@ def cut_fine_proxy(
         "-preset",
         "veryfast",
         "-crf",
-        "24",
+        str(crf),
         "-pix_fmt",
         "yuv420p",
     ]

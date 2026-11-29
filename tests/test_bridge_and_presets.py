@@ -173,8 +173,17 @@ def test_zero_api_antigravity_bridge_roundtrip(tmp_path: Path) -> None:
 
     fine_manifest, fine_manifest_path = prepare_fine_batch(coarse_results_path, cfg, fine_fps=4.0)
     assert fine_manifest_path.exists()
-    assert "$ref" not in json.dumps(fine_manifest["schema"])
-    assert "$defs" not in json.dumps(fine_manifest["schema"])
+    fine_schema_str = json.dumps(fine_manifest["schema"])
+    assert "$ref" not in fine_schema_str
+    assert "$defs" not in fine_schema_str
+    assert "anyOf" not in fine_schema_str
+    events_schema = fine_manifest["schema"]["properties"]["events"]
+    assert events_schema["type"] == "array"
+    assert "attribution" in events_schema["items"]["required"]
+    assert "hud_check" in fine_manifest["schema"]["required"]
+    hud_schema = fine_manifest["schema"]["properties"]["hud_check"]
+    assert hud_schema["type"] == "object"
+    assert "player_dealt_damage" in hud_schema["required"]
     iv_info = fine_manifest["videos"][0]["intervals"][0]
     assert Path(iv_info["proxy_path"]).exists()
 
@@ -246,6 +255,137 @@ def test_zero_api_antigravity_bridge_roundtrip(tmp_path: Path) -> None:
     archived = archive_highlights(db, rows, cfg, lossless=True)
     assert len(archived) == 1
     assert archived[0].exists()
+
+
+def test_observed_kill_normalizes_attribution_aliases() -> None:
+    from apex_clipper.schemas import ObservedKill
+
+    k1 = ObservedKill.model_validate({"time": "00:07.0", "event_type": "knock", "owner": "player", "weapon": "R-99"})
+    k2 = ObservedKill.model_validate({"time": "00:09.1", "event_type": "elimination", "actor": "player", "weapon": "小帮手"})
+    k3 = ObservedKill.model_validate({"time": "00:12.0", "event_type": "knock", "weapon": "CAR"})
+    assert k1.attribution == "player"
+    assert k2.attribution == "player"
+    assert k3.attribution == "uncertain"
+
+
+def test_hud_guardrail_blocks_teammate_win_hallucination() -> None:
+    from apex_clipper.schemas import FineScanResult
+
+    hallucinated = FineScanResult.model_validate(
+        {
+            "hud_check": {
+                "player_name": "PlayerOne",
+                "kills_before": 15,
+                "kills_after": 15,
+                "damage_before": 3252,
+                "damage_after": 3252,
+                "player_dealt_damage": "no",
+                "note": "克雷贝尔空枪，队友收掉最后一人",
+            },
+            "events": [
+                {"time": "00:15.4", "event_type": "elimination", "attribution": "player", "weapon": "CAR"},
+            ],
+            "highlights": [
+                {
+                    "is_valid_highlight": True,
+                    "clip_start": "00:10.0",
+                    "clip_end": "00:18.0",
+                    "peak_moment": "00:15.4",
+                    "score": 8.0,
+                    "category": "吃鸡决赛圈",
+                    "knock_count": 1,
+                    "is_squad_wipe": True,
+                    "legend": "地平线",
+                    "weapons": ["克雷贝尔", "CAR"],
+                    "hook_caption": "克雷贝尔破甲切CAR吃鸡",
+                    "reason": "破甲补枪拿下冠军",
+                    "kills": [{"time": "00:15.4", "event_type": "squad_wipe", "weapon": "CAR"}],
+                }
+            ],
+        }
+    )
+    h = hallucinated.highlights[0]
+    assert h.is_valid_highlight is False
+    assert h.score <= 4.5
+    assert h.knock_count == 0
+    assert h.is_squad_wipe is False
+    assert h.kills == []
+    assert hallucinated.events == []
+
+
+def test_hud_guardrail_preserves_funny_fails_and_real_knocks() -> None:
+    from apex_clipper.schemas import FineScanResult
+
+    funny = FineScanResult.model_validate(
+        {
+            "hud_check": {
+                "player_name": "PlayerOne",
+                "kills_before": 2,
+                "kills_after": 2,
+                "damage_before": 400,
+                "damage_after": 400,
+                "player_dealt_damage": False,
+            },
+            "events": [],
+            "highlights": [
+                {
+                    "is_valid_highlight": True,
+                    "clip_start": "00:01.0",
+                    "clip_end": "00:09.0",
+                    "peak_moment": "00:05.0",
+                    "score": 7.5,
+                    "category": "搞笑下饭",
+                    "knock_count": 0,
+                    "legend": "地平线",
+                    "weapons": ["R-99"],
+                    "hook_caption": "满弹匣描边掉虚空",
+                    "reason": "一枪没中还掉下去",
+                    "kills": [{"time": "00:05.0", "event_type": "funny_fail", "weapon": "R-99"}],
+                }
+            ],
+        }
+    )
+    assert funny.highlights[0].is_valid_highlight is True
+    assert funny.highlights[0].score == 7.5
+    assert len(funny.highlights[0].kills) == 1
+
+    # Real knock without finish: kills stay flat, damage increases -> must NOT be blocked!
+    real_knock = FineScanResult.model_validate(
+        {
+            "hud_check": {
+                "player_name": "PlayerOne",
+                "kills_before": 5,
+                "kills_after": 5,
+                "damage_before": 1200,
+                "damage_after": 1410,
+                "player_dealt_damage": "yes",
+            },
+            "events": [
+                {"time": "00:08.0", "event_type": "knock", "attribution": "player", "weapon": "R-99"},
+            ],
+            "highlights": [
+                {
+                    "is_valid_highlight": True,
+                    "clip_start": "00:02.0",
+                    "clip_end": "00:11.0",
+                    "peak_moment": "00:08.0",
+                    "score": 8.2,
+                    "category": "一梭子锁死",
+                    "knock_count": 1,
+                    "legend": "地平线",
+                    "weapons": ["R-99"],
+                    "hook_caption": "R-99 一梭子锁死紫甲",
+                    "reason": "精准跟枪一梭子击倒满甲对手",
+                    "kills": [{"time": "00:08.0", "event_type": "knock", "weapon": "R-99"}],
+                }
+            ],
+        }
+    )
+    assert real_knock.highlights[0].is_valid_highlight is True
+    assert real_knock.highlights[0].score == 8.2
+    assert real_knock.highlights[0].knock_count == 1
+    assert len(real_knock.events) == 1
+    assert real_knock.events[0].attribution == "player"
 
 
 def test_antigravity_workflow_script_syntax() -> None:

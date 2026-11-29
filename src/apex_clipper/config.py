@@ -73,7 +73,7 @@ class AntigravityConfig(BaseModel):
 
     coarse_model_tier: str = "flash_lite"  # "flash_lite", "flash", "inherit", "pro"
     fine_model_tier: str = "flash"  # "flash_lite", "flash", "inherit", "pro"
-    fine_fps: float = 4.0
+    fine_fps: float = 6.0
 
 
 class ProxyConfig(BaseModel):
@@ -83,8 +83,9 @@ class ProxyConfig(BaseModel):
     coarse_fps: float = 1.5
     coarse_audio_bitrate: str = "48k"
 
-    fine_height: int = 720
+    fine_height: int = 1080
     fine_fps: float = 6.0
+    fine_crf: int = 26
     fine_audio_bitrate: str = "96k"
     fine_pad_before_sec: float = 5.0
     fine_pad_after_sec: float = 4.0
