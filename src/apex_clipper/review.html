@@ -23,9 +23,9 @@
     }
     header,
     main {
-      max-width: 1580px;
+      max-width: 1620px;
       margin: auto;
-      padding: 18px 3vw;
+      padding: 18px 2.5vw;
     }
     header {
       display: flex;
@@ -39,6 +39,7 @@
     }
     h1,
     h2,
+    h3,
     p {
       margin: 0;
     }
@@ -48,13 +49,16 @@
     h2 {
       font-size: 17px;
     }
+    h3 {
+      font-size: 15px;
+    }
     main {
       display: grid;
-      grid-template-columns: minmax(230px, 1fr) minmax(350px, 2.4fr) minmax(
-          230px,
-          1fr
+      grid-template-columns: minmax(250px, 1.05fr) minmax(380px, 2.35fr) minmax(
+          250px,
+          1.05fr
         );
-      gap: 22px;
+      gap: 20px;
     }
     section,
     aside {
@@ -66,7 +70,7 @@
       flex-wrap: wrap;
       align-items: center;
       gap: 7px;
-      margin: 10px 0;
+      margin: 9px 0;
     }
     button,
     input,
@@ -95,10 +99,78 @@
       border-color: transparent;
       font-weight: 650;
     }
+    .accent {
+      background: #263547;
+      border-color: #38bdf8;
+      color: #e0f2fe;
+    }
+    .danger {
+      border-color: #ef4444;
+      color: #fecaca;
+    }
+    #vodTimeline {
+      position: relative;
+      height: 26px;
+      margin: 8px 4px 2px;
+      background: linear-gradient(
+        transparent 11px,
+        #363e47 11px,
+        #363e47 15px,
+        transparent 15px
+      );
+      cursor: pointer;
+      user-select: none;
+    }
+    #vodTimeline .vod-win {
+      position: absolute;
+      top: 10px;
+      height: 6px;
+      background: rgba(237, 179, 123, 0.28);
+      border-radius: 3px;
+      pointer-events: none;
+    }
+    #vodTimeline .vod-pin {
+      position: absolute;
+      top: 2px;
+      width: 10px;
+      height: 20px;
+      transform: translateX(-50%);
+      border-radius: 3px;
+      border: 1px solid #0f172a;
+      cursor: pointer;
+      z-index: 3;
+      padding: 0;
+    }
+    #vodTimeline .vod-pin.missed {
+      background: #ef4444;
+    }
+    #vodTimeline .vod-pin.teammate {
+      background: #f59e0b;
+    }
+    #vodTimeline .vod-pin.confirm {
+      background: #22c55e;
+    }
+    #vodTimeline .vod-pin.other {
+      background: #a855f7;
+    }
+    #vodTimeline .vod-pin.active {
+      outline: 2px solid #fff;
+      z-index: 5;
+    }
+    #vodTimeline .vod-playhead {
+      position: absolute;
+      top: 1px;
+      bottom: 1px;
+      width: 2px;
+      background: #38bdf8;
+      transform: translateX(-50%);
+      pointer-events: none;
+      z-index: 4;
+    }
     #timeline {
       position: relative;
       height: 36px;
-      margin: 8px 4px;
+      margin: 4px 4px 8px;
       background: linear-gradient(
         transparent 16px,
         #495159 16px,
@@ -173,7 +245,7 @@
       border-radius: 6px;
     }
     .queue {
-      max-height: 68vh;
+      max-height: 62vh;
       overflow: auto;
     }
     .card {
@@ -195,7 +267,7 @@
       display: block;
     }
     input[type="number"] {
-      width: 85px;
+      width: 82px;
     }
     select {
       max-width: 100%;
@@ -210,7 +282,7 @@
       color: #d6c3b2;
     }
     details {
-      margin-top: 16px;
+      margin-top: 14px;
       border-top: 1px solid #394049;
       padding: 10px 0;
     }
@@ -218,7 +290,7 @@
       cursor: pointer;
     }
     .title {
-      margin: 10px 0 4px;
+      margin: 8px 0 4px;
     }
     #meta {
       margin: 0 0 8px;
@@ -256,6 +328,34 @@
     .score-C {
       background: #3f4752;
       color: #e2e8f0;
+    }
+    .panel {
+      background: #171c22;
+      border: 1px solid #38bdf8;
+      border-radius: 8px;
+      padding: 12px;
+      margin: 10px 0;
+    }
+    .panel[hidden] {
+      display: none;
+    }
+    .ann-card {
+      padding: 7px 9px;
+      border: 1px solid #343c47;
+      border-radius: 6px;
+      margin-bottom: 6px;
+      background: #1a2027;
+    }
+    .ann-card.selected {
+      border-color: #38bdf8;
+      background: #1f2a36;
+    }
+    .pager {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin: 8px 0;
     }
     @media (max-width: 960px) {
       main {
@@ -304,6 +404,9 @@
           <option value="scene">整波</option>
           <option value="manual">手动</option>
         </select>
+        <select id="weapon" aria-label="武器">
+          <option value="">全部武器</option>
+        </select>
         <select id="sort" aria-label="排序">
           <option value="time">整局回顾</option>
           <option value="aim">枪法</option>
@@ -318,22 +421,32 @@
       </div>
       <small id="counts"></small>
       <div class="queue" id="queue"></div>
-      <details>
+      <div class="pager">
+        <button id="prevPage">上一页</button>
+        <small id="pageInfo"></small>
+        <button id="nextPage">下一页</button>
+      </div>
+      <details id="windowsBox">
         <summary>粗扫区间</summary>
         <div id="windows"></div>
       </details>
     </aside>
+
     <section>
       <h2 id="title" class="title">选择素材或录像</h2>
       <p id="meta"></p>
       <video id="player" controls preload="metadata"></video>
+      <small id="vodBarLabel">整局时间轴（点击跳转；彩色标记为人工纠错/漏检标注）</small>
+      <div id="vodTimeline" aria-label="整局原片时间轴与标注标记"></div>
       <div id="timeline" aria-label="片段时间轴"></div>
       <div class="row">
         <button id="replay">从入点重播</button
         ><button id="replayPeak">爆点前 3 秒</button
         ><label
           ><input id="loopBounds" type="checkbox" checked />到出点暂停</label
-        ><button id="compat">兼容预览 · 30 秒</button><small id="clock"></small>
+        ><button id="compat">兼容预览 · 30 秒</button
+        ><button id="annotateBtn" class="accent">标注此处 M</button
+        ><small id="clock"></small>
       </div>
       <div class="row" id="cuts"></div>
       <div class="row">
@@ -360,8 +473,80 @@
         </div>
       </details>
     </section>
+
     <aside>
-      <h2>剪辑单</h2>
+      <div id="annotatePanel" class="panel" hidden>
+        <div class="card-head">
+          <h3 id="annTitle">标注此处</h3>
+          <button id="annClose">关闭</button>
+        </div>
+        <small id="annContext"></small>
+        <div class="row" id="annQuick"></div>
+        <div class="row">
+          <label
+            >类型
+            <select id="annCaseType">
+              <option value="teammate_kill">队友击倒（误归玩家）</option>
+              <option value="missed_player_kill">漏检 → 玩家击倒</option>
+              <option value="missed_player_elim">漏检 → 玩家淘汰</option>
+              <option value="false_positive">非击杀误报</option>
+              <option value="rule_over_rejected">规则误删（应归玩家）</option>
+              <option value="wrong_weapon">武器识别错误</option>
+              <option value="wrong_timing">爆点/区间偏差</option>
+              <option value="confirm_correct">确认模型判断正确</option>
+              <option value="other">其他纠正</option>
+            </select></label
+          >
+          <label
+            >实际归属
+            <select id="annAttr">
+              <option value="player">玩家本人</option>
+              <option value="teammate">队友</option>
+              <option value="none">无击倒/误报</option>
+              <option value="uncertain">不确定</option>
+            </select></label
+          >
+        </div>
+        <div class="row">
+          <label
+            >事件
+            <select id="annEvent">
+              <option value="knock">击倒</option>
+              <option value="elimination">直接淘汰</option>
+              <option value="none">无事件</option>
+            </select></label
+          >
+          <input id="annWeapon" placeholder="实际武器（选填）" />
+        </div>
+        <div class="row">
+          <label>入点 <input id="annStart" type="number" step=".01" /></label>
+          <label>爆点 <input id="annPeak" type="number" step=".01" /></label>
+          <label>出点 <input id="annEnd" type="number" step=".01" /></label>
+        </div>
+        <div class="row">
+          <button id="annUseStart">当前帧→入点</button>
+          <button id="annUsePeak">当前帧→爆点</button>
+          <button id="annUseEnd">当前帧→出点</button>
+        </div>
+        <div class="row">
+          <input
+            id="annNote"
+            placeholder="备注（选填）"
+            style="flex: 1; min-width: 140px"
+          />
+        </div>
+        <div class="row">
+          <button id="annSave" class="primary">保存标注</button>
+          <button id="annUndo" class="danger" hidden>撤销此标注</button>
+        </div>
+      </div>
+
+      <details id="annSection" open>
+        <summary>本局标注（纠错 / 漏检） <span id="annCount">0</span></summary>
+        <div id="annList"></div>
+      </details>
+
+      <h2 style="margin-top: 14px">剪辑单</h2>
       <div class="row">
         <select id="project" aria-label="当前剪辑单"></select>
       </div>
@@ -377,22 +562,43 @@
       <div id="export"></div>
     </aside>
   </main>
+
   <script>
     "use strict";
     const el = (id) => document.getElementById(id),
       player = el("player");
-    let state,
+
+    const PAGE_SIZE = 50;
+    let boot = { videos: [], lists: [], weapons: [], config: null },
+      pageData = { items: [], page: 1, page_size: PAGE_SIZE, total: 0, filtered: 0, uncertain: 0, has_more: false },
+      visible = [],
+      windows = [],
+      annotations = [],
       selected = null,
       activeVideo = null,
       projectId = null,
       editing = null,
+      editingAnnId = null,
       offset = 0,
       last = null,
-      visible = [],
       seekTo = 0,
       autoPlayPending = false,
-      busy = false;
+      busy = false,
+      searchTimer = 0;
+
     const names = { kill: "逐杀", scene: "整波", manual: "手动" };
+    const caseLabels = {
+      teammate_kill: "队友击倒",
+      missed_player_kill: "漏检·玩家击倒",
+      missed_player_elim: "漏检·玩家淘汰",
+      false_positive: "非击杀误报",
+      rule_over_rejected: "规则误删",
+      wrong_weapon: "武器错误",
+      wrong_timing: "时间偏差",
+      confirm_correct: "确认正确",
+      other: "其他纠正",
+    };
+
     function scoreTier(s) {
       if (s >= 9.0) return "S";
       if (s >= 8.0) return "A";
@@ -407,7 +613,7 @@
       b.className = "score score-" + tier;
       return b;
     }
-    function recordMeta(r) {
+    function recordMeta(r, asset = null) {
       if (!r) return "";
       const parts = [];
       if (Number(r.score || 0) > 0)
@@ -416,6 +622,10 @@
       if (r.legend && r.legend !== "未知") parts.push(r.legend);
       if (r.weapons?.length) parts.push(r.weapons.join(" / "));
       if (r.knock_count) parts.push(r.knock_count + " 倒" + (r.is_squad_wipe ? " ★灭队" : ""));
+      if (asset?.conflict) parts.push("⚠ 归属冲突");
+      if (asset?.rule_reason) parts.push(asset.rule_reason);
+      if (asset?.before_frame_sec != null && asset?.after_frame_sec != null)
+        parts.push("核验帧 " + sec(asset.before_frame_sec) + "s / " + sec(asset.after_frame_sec) + "s");
       if (r.reason) parts.push(r.reason);
       return parts.join(" · ");
     }
@@ -427,8 +637,9 @@
       n.textContent = text;
       return n;
     }
-    function btn(text, run) {
+    function btn(text, run, cls = "") {
       const b = node("button", text);
+      if (cls) b.className = cls;
       b.onclick = () => safe(run);
       return b;
     }
@@ -441,16 +652,19 @@
     }
     function options(sel, pairs, value) {
       sel.replaceChildren(...pairs.map(([v, s]) => new Option(s, v)));
-      sel.value = value;
+      if (pairs.some(([v]) => String(v) === String(value))) sel.value = value;
     }
     function proj() {
-      return state.lists.find((p) => p.id === projectId);
+      return boot.lists.find((p) => p.id === projectId);
     }
     function current() {
-      return state.assets.find((a) => a.key === selected);
+      return visible.find((a) => a.key === selected) || null;
+    }
+    function videoById(id) {
+      return boot.videos.find((v) => v.id === Number(id));
     }
     function videoName(id) {
-      return state.videos.find((v) => v.id === id)?.file_name || "原片不可用";
+      return videoById(id)?.file_name || "原片不可用";
     }
     function sec(v) {
       return Number(v).toFixed(2);
@@ -460,25 +674,14 @@
         ["start", "peak", "end"].map((k) => [k, Number(el(k).value)]),
       );
     }
-    async function refresh() {
-      const r = await fetch("/api/state");
-      if (!r.ok) throw Error("无法读取素材库");
-      state = await r.json();
-      const source = el("source").value || "all";
-      options(
-        el("source"),
-        [["all", "所有录像"], ...state.videos.map((v) => [v.id, v.file_name])],
-        source,
-      );
-      if (!proj()) projectId = state.lists[0]?.id;
-      options(
-        el("project"),
-        state.lists.map((p) => [p.id, p.name]),
-        projectId,
-      );
-      draw();
+
+    async function apiGet(path) {
+      const r = await fetch(path);
+      const data = await r.json();
+      if (!r.ok) throw Error(data.error || "请求失败");
+      return data;
     }
-    async function change(op, payload) {
+    async function apiPost(op, payload) {
       if (busy) throw Error("正在保存");
       busy = true;
       try {
@@ -488,13 +691,113 @@
           body: JSON.stringify(payload),
         });
         const data = await r.json();
-        if (!r.ok) throw Error(data.error);
-        await refresh();
-        return data.value;
+        if (!r.ok) throw Error(data.error || "保存失败");
+        return data;
       } finally {
         busy = false;
       }
     }
+
+    async function loadBootstrap() {
+      boot = await apiGet("/api/bootstrap");
+      const sourceVal = el("source").value || "all";
+      options(
+        el("source"),
+        [["all", "所有录像"], ...boot.videos.map((v) => [v.id, v.file_name])],
+        sourceVal,
+      );
+      const wepVal = el("weapon").value || "";
+      options(
+        el("weapon"),
+        [["", "全部武器"], ...boot.weapons.map((w) => [w, w])],
+        wepVal,
+      );
+      if (!proj()) projectId = boot.lists[0]?.id ?? null;
+      renderProjectsSelect();
+      renderCutList();
+    }
+
+    function renderProjectsSelect() {
+      options(
+        el("project"),
+        boot.lists.map((p) => [p.id, p.name]),
+        projectId ?? "",
+      );
+    }
+
+    async function loadAssets(page = 1, { autoSelect = false } = {}) {
+      const params = new URLSearchParams({
+        video_id: el("source").value || "all",
+        filter: el("filter").value || "all",
+        kind: el("kind").value || "",
+        weapon: el("weapon").value || "",
+        sort: el("sort").value || "time",
+        q: el("search").value || "",
+        page: String(page),
+        page_size: String(PAGE_SIZE),
+      });
+      pageData = await apiGet("/api/assets?" + params.toString());
+      visible = pageData.items;
+      renderQueue();
+      if (autoSelect) {
+        if (visible.length) {
+          await select(visible[0], false);
+        } else {
+          selected = null;
+          editing = null;
+          if (el("source").value !== "all") {
+            await openFullVideoBrowse(Number(el("source").value));
+          } else {
+            renderButtons();
+          }
+        }
+      } else if (selected && !visible.some((a) => a.key === selected)) {
+        selected = null;
+        renderButtons();
+      }
+    }
+
+    async function loadVideoContext(videoId) {
+      if (!videoId) {
+        windows = [];
+        annotations = [];
+        renderWindows();
+        renderAnnotations();
+        renderVodTimeline();
+        return;
+      }
+      const [winRes, annRes] = await Promise.all([
+        apiGet("/api/windows?video_id=" + videoId),
+        apiGet("/api/annotations?video_id=" + videoId),
+      ]);
+      windows = winRes.windows || [];
+      annotations = annRes.annotations || [];
+      renderWindows();
+      renderAnnotations();
+      renderVodTimeline();
+    }
+
+    async function openFullVideoBrowse(videoId) {
+      const v = videoById(videoId);
+      if (!v) return;
+      selected = null;
+      editing = null;
+      el("loopBounds").checked = false;
+      focusRecord(
+        {
+          start_sec: 0,
+          peak_moment_sec: 0,
+          end_sec: Math.max(0.5, v.duration_sec),
+        },
+        videoId,
+        v.file_name + " · 全片浏览（可随时点「标注此处」补标漏检）",
+        false,
+      );
+      await loadVideoContext(videoId);
+      renderQueue();
+      renderButtons();
+    }
+
     function view(id, t, compat = false, autoplay = false) {
       if (!id) return;
       const file = "/media/" + id;
@@ -521,6 +824,7 @@
       } else seekTo = t;
       activeVideo = id;
     }
+
     player.onloadedmetadata = () => {
       player.currentTime = Math.min(seekTo, player.duration || seekTo);
       updatePlayhead();
@@ -530,12 +834,22 @@
       }
     };
     player.onerror = () => msg("浏览器无法播放原片，可切换到兼容预览");
+
     let playheadEl = null,
       progressEl = null,
-      rafId = 0;
+      vodPlayheadEl = null,
+      rafId = 0,
+      regionStart = 0,
+      regionEnd = 1;
+
     function updatePlayhead() {
       const t = (player.currentTime || 0) + offset;
       el("clock").textContent = sec(t) + " 秒 · 原片时间";
+      const v = videoById(activeVideo);
+      if (vodPlayheadEl && v && v.duration_sec > 0) {
+        const pct = Math.max(0, Math.min(100, (100 * t) / v.duration_sec));
+        vodPlayheadEl.style.left = pct + "%";
+      }
       if (!playheadEl) return;
       const span = Math.max(0.001, regionEnd - regionStart);
       const rawPct = (100 * (t - regionStart)) / span;
@@ -587,8 +901,65 @@
       )
         player.pause();
     };
-    let regionStart = 0,
-      regionEnd = 1;
+
+    function annPinClass(ann) {
+      if (ann.is_missed) return "missed";
+      if (ann.case_type === "confirm_correct") return "confirm";
+      if (ann.case_type === "teammate_kill" || ann.case_type === "false_positive")
+        return "teammate";
+      return "other";
+    }
+
+    function renderVodTimeline() {
+      const bar = el("vodTimeline");
+      bar.replaceChildren();
+      const v = videoById(activeVideo);
+      if (!v || !(v.duration_sec > 0)) {
+        vodPlayheadEl = null;
+        return;
+      }
+      const dur = v.duration_sec;
+      for (const w of windows) {
+        const seg = node("div", "");
+        seg.className = "vod-win";
+        seg.style.left = (100 * w.start) / dur + "%";
+        seg.style.width = Math.max(0.4, (100 * (w.end - w.start)) / dur) + "%";
+        bar.append(seg);
+      }
+      for (const ann of annotations) {
+        const pin = node("button", "");
+        pin.className =
+          "vod-pin " + annPinClass(ann) + (editingAnnId === ann.id ? " active" : "");
+        pin.style.left = (100 * ann.peak_sec) / dur + "%";
+        pin.title =
+          sec(ann.peak_sec) +
+          "s · " +
+          (caseLabels[ann.case_type] || ann.case_type) +
+          (ann.note ? " · " + ann.note : "");
+        pin.onclick = (e) => {
+          e.stopPropagation();
+          jumpToAnnotation(ann);
+        };
+        bar.append(pin);
+      }
+      vodPlayheadEl = node("div", "");
+      vodPlayheadEl.className = "vod-playhead";
+      bar.append(vodPlayheadEl);
+      updatePlayhead();
+    }
+
+    el("vodTimeline").onclick = (e) => {
+      const v = videoById(activeVideo);
+      if (!v || !(v.duration_sec > 0)) return;
+      const box = el("vodTimeline").getBoundingClientRect();
+      const t = Math.max(
+        0,
+        Math.min(v.duration_sec, (v.duration_sec * (e.clientX - box.left)) / box.width),
+      );
+      el("loopBounds").checked = false;
+      view(activeVideo, t, player.src.includes("/preview/"), false);
+    };
+
     function timeline() {
       const bar = el("timeline");
       bar.replaceChildren();
@@ -620,6 +991,7 @@
       bar.append(playheadEl);
       updatePlayhead();
     }
+
     el("timeline").onclick = (e) => {
       if (!activeVideo) return;
       const box = el("timeline").getBoundingClientRect();
@@ -628,10 +1000,11 @@
         ((regionEnd - regionStart) * (e.clientX - box.left)) / box.width;
       view(activeVideo, t, player.src.includes("/preview/"));
     };
-    function focusRecord(record, id, title, autoplay = false) {
+
+    function focusRecord(record, id, title, autoplay = false, asset = null) {
       player.pause();
       el("title").textContent = title;
-      el("meta").textContent = recordMeta(record);
+      el("meta").textContent = recordMeta(record, asset);
       for (const [k, f] of [
         ["start", "start_sec"],
         ["peak", "peak_moment_sec"],
@@ -641,78 +1014,43 @@
       timeline();
       view(id, record.start_sec, false, autoplay);
     }
-    function select(m, autoplay = true) {
+
+    async function select(m, autoplay = true) {
       if (!m) return;
+      const prevVideo = activeVideo;
       editing = null;
       selected = m.key;
+      el("loopBounds").checked = true;
       focusRecord(
         m.record,
         m.video_id,
         m.record.hook_caption || m.record.category,
         autoplay,
+        m,
       );
       msg("");
-      draw();
-    }
-    function order(m) {
-      const r = m.record;
-      switch (el("sort").value) {
-        case "aim":
-          return (
-            -(
-              Number(r.tags.includes("一梭子")) + Number(r.headshot_count > 0)
-            ) *
-              1000 -
-            r.knock_count
-          );
-        case "clutch":
-          return -(
-            Number(r.is_clutch) * 100 +
-            Number(r.is_squad_wipe) * 10 +
-            Number(r.is_shield_swap)
-          );
-        case "score":
-          return -r.score;
-        default:
-          return 0;
+      if (prevVideo !== m.video_id) {
+        await loadVideoContext(m.video_id);
+      } else {
+        renderVodTimeline();
       }
+      renderQueue();
+      renderButtons();
     }
-    function draw() {
-      const source = el("source").value,
-        f = el("filter").value,
-        q = el("search").value.toLowerCase();
-      const pool = state.assets.filter(
-        (m) => source === "all" || m.video_id === Number(source),
-      );
-      visible = pool
-        .filter(
-          (m) =>
-            (!el("kind").value || el("kind").value === m.kind) &&
-            (f === "rejected"
-              ? m.status === "rejected"
-              : m.status !== "rejected" &&
-                (f === "all" ||
-                  (f === "rec" && m.recommended) ||
-                  (f === "uncertain" && m.uncertain) ||
-                  (f === "star" && m.status === "star"))) &&
-            [m.record.hook_caption, ...m.record.weapons, ...m.record.tags]
-              .join(" ")
-              .toLowerCase()
-              .includes(q),
-        )
-        .sort(
-          (a, b) =>
-            order(a) - order(b) ||
-            a.video_id - b.video_id ||
-            a.record.peak_moment_sec - b.record.peak_moment_sec,
-        );
+
+    function renderQueue() {
       el("counts").textContent =
-        "当前 " +
-        visible.length +
+        "匹配 " +
+        pageData.filtered +
         " / " +
-        pool.length +
+        pageData.total +
         " 条 · 待确认 " +
-        pool.filter((m) => m.uncertain).length;
+        pageData.uncertain;
+      const totalPages = Math.max(1, Math.ceil(pageData.filtered / pageData.page_size));
+      el("pageInfo").textContent = "第 " + pageData.page + " / " + totalPages + " 页";
+      el("prevPage").disabled = pageData.page <= 1;
+      el("nextPage").disabled = !pageData.has_more;
+
       el("queue").replaceChildren(
         ...visible.map((m) => {
           const b = btn("", () => select(m, true));
@@ -737,50 +1075,62 @@
                 "s" +
                 (m.status === "star" ? " ★" : "") +
                 (m.status === "seen" ? " · 已看" : "") +
-                (m.uncertain ? " · 待确认" : ""),
+                (m.uncertain ? " · 待确认" : "") +
+                (m.conflict ? " ⚠冲突" : ""),
             ),
           );
           return b;
         }),
       );
-      el("windows").replaceChildren(
-        ...state.windows
-          .filter((w) => source === "all" || w.video_id === Number(source))
-          .map((w) =>
-            btn(
-              "#" +
-                w.id +
-                " " +
-                (w.pending ? "待精析" : "已精析") +
-                " · " +
-                w.hint,
-              () => {
-                selected = null;
-                editing = null;
-                focusRecord(
-                  {
-                    start_sec: w.start,
-                    end_sec: w.end,
-                    peak_moment_sec: (w.start + w.end) / 2,
-                  },
-                  w.video_id,
-                  "区间 #" + w.id,
-                  true,
-                );
-                draw();
-              },
-            ),
-          ),
-      );
-      if (!visible.length)
+      if (!visible.length) {
         el("queue").append(
           node(
             "small",
-            state.videos.length
-              ? "此筛选没有素材。可选择录像并手动补片。"
+            boot.videos.length
+              ? "此筛选没有素材。可选择具体录像全片浏览，并点击「标注此处」补标漏检或手动补片。"
               : "先扫描录像，或用 review 加原片路径开始手工选片。",
           ),
         );
+      }
+    }
+
+    function renderWindows() {
+      el("windows").replaceChildren(
+        ...windows.map((w) =>
+          btn(
+            "#" +
+              w.id +
+              " " +
+              (w.pending ? "待精析" : "已精析") +
+              " · " +
+              sec(w.start) +
+              "-" +
+              sec(w.end) +
+              "s · " +
+              w.hint,
+            () => {
+              selected = null;
+              editing = null;
+              el("loopBounds").checked = true;
+              focusRecord(
+                {
+                  start_sec: w.start,
+                  end_sec: w.end,
+                  peak_moment_sec: (w.start + w.end) / 2,
+                },
+                w.video_id,
+                "区间 #" + w.id,
+                true,
+              );
+              renderQueue();
+              renderButtons();
+            },
+          ),
+        ),
+      );
+    }
+
+    function renderCutList() {
       const p = proj();
       el("items").replaceChildren(
         ...(p?.items || []).map((it, i) => {
@@ -790,13 +1140,15 @@
             () => {
               editing = { index: i, revision: p.revision };
               selected = null;
+              el("loopBounds").checked = true;
               focusRecord(
                 it.record,
                 it.video_id,
                 "剪辑单 · " + it.record.hook_caption,
                 true,
               );
-              draw();
+              renderQueue();
+              renderButtons();
             },
           );
           const itemScore =
@@ -814,16 +1166,18 @@
                 "s",
             ),
           );
-          const action = (op, extra) =>
-            change(op, {
+          const action = async (op, extra) => {
+            const res = await apiPost(op, {
               list_id: p.id,
               revision: p.revision,
               index: i,
               ...extra,
-            }).then(() => {
-              editing = null;
-              draw();
             });
+            updateLocalCutList(res.list);
+            editing = null;
+            renderCutList();
+            renderButtons();
+          };
           if (i) d.append(btn("↑", () => action("move", { to: i - 1 })));
           if (i < p.items.length - 1)
             d.append(btn("↓", () => action("move", { to: i + 1 })));
@@ -834,8 +1188,8 @@
       el("export").replaceChildren();
       if (p?.items.length) {
         for (const cmd of ["export-jy", "export-mp4"]) {
-          const config = state.config
-            ? " --config '" + state.config.replaceAll("'", "''") + "'"
+          const config = boot.config
+            ? " --config '" + boot.config.replaceAll("'", "''") + "'"
             : "";
           const line = "apex-clipper " + cmd + " --cut-list " + p.id + config;
           el("export").append(
@@ -850,45 +1204,268 @@
           );
         }
       }
+    }
+
+    function updateLocalCutList(updatedList) {
+      if (!updatedList) return;
+      const idx = boot.lists.findIndex((p) => p.id === updatedList.id);
+      if (idx >= 0) boot.lists[idx] = updatedList;
+      else boot.lists.push(updatedList);
+      projectId = updatedList.id;
+      renderProjectsSelect();
+    }
+
+    function renderButtons() {
+      const m = current(),
+        p = proj();
       el("relink").replaceChildren();
-      if (current()?.needs_match) {
-        const targets = state.assets.filter(
-          (m) =>
-            m.video_id === current().video_id &&
-            m.kind === current().kind &&
-            m.key !== selected &&
-            !m.needs_match,
+      if (m?.needs_match) {
+        const targets = visible.filter(
+          (t) =>
+            t.video_id === m.video_id &&
+            t.kind === m.kind &&
+            t.key !== selected &&
+            !t.needs_match,
         );
         if (targets.length) {
           const choices = node("select", "");
           options(
             choices,
-            targets.map((m) => [
-              m.key,
-              sec(m.record.peak_moment_sec) + "s " + m.record.hook_caption,
+            targets.map((t) => [
+              t.key,
+              sec(t.record.peak_moment_sec) + "s " + t.record.hook_caption,
             ]),
             targets[0].key,
           );
           el("relink").append(
             choices,
             btn("关联重扫结果", async () => {
-              const key = await change("relink", {
+              const res = await apiPost("relink", {
                 key: selected,
                 target: choices.value,
               });
-              select(state.assets.find((m) => m.key === key));
+              await loadAssets(pageData.page);
+              const found = visible.find((x) => x.key === res.value);
+              if (found) await select(found, false);
             }),
           );
         }
       }
       for (const k of ["star", "next", "reject", "confirm", "add"])
-        el(k).disabled = !current() || (k === "add" && !p);
-      el("save").disabled = !current() && !editing;
+        el(k).disabled = !m || (k === "add" && !p);
+      el("save").disabled = !m && !editing;
       el("undo").disabled = !last;
-      el("confirm").hidden = !current()?.uncertain || current()?.needs_match;
+      el("annotateBtn").disabled = !activeVideo;
+      el("confirm").hidden = !m?.uncertain || m?.needs_match;
       el("star").textContent =
-        current()?.status === "star" ? "取消收藏 K" : "收藏 ★ K";
+        m?.status === "star" ? "取消收藏 K" : "收藏 ★ K";
     }
+
+    // ---------- In-player Annotation Panel (TODO #4) ----------
+
+    function openAnnotatePanel(existingAnn = null) {
+      if (!activeVideo) throw Error("请先选择录像");
+      player.pause();
+      const v = videoById(activeVideo);
+      const dur = v?.duration_sec || 3600;
+      const nowT = Math.max(0, Math.min(dur, (player.currentTime || 0) + offset));
+      const m = current();
+
+      el("annotatePanel").hidden = false;
+      el("annQuick").replaceChildren();
+
+      if (existingAnn) {
+        editingAnnId = existingAnn.id;
+        el("annTitle").textContent =
+          "编辑标注 #" + existingAnn.id + "（第 " + existingAnn.revision + " 版）";
+        el("annContext").textContent =
+          "原片时间 " +
+          sec(existingAnn.peak_sec) +
+          "s" +
+          (existingAnn.is_missed
+            ? " · 漏检补标"
+            : " · 模型原判: " +
+              (existingAnn.model_judgment?.hook_caption ||
+                existingAnn.model_judgment?.attribution ||
+                "已有候选"));
+        el("annCaseType").value = existingAnn.case_type;
+        el("annAttr").value = existingAnn.expected_attribution || "player";
+        el("annEvent").value = existingAnn.expected_event_type || "knock";
+        el("annWeapon").value = existingAnn.expected_weapon || "";
+        el("annStart").value = sec(existingAnn.start_sec);
+        el("annPeak").value = sec(existingAnn.peak_sec);
+        el("annEnd").value = sec(existingAnn.end_sec);
+        el("annNote").value = existingAnn.note || "";
+        el("annUndo").hidden = false;
+      } else {
+        editingAnnId = null;
+        const onCandidate = Boolean(m && m.video_id === activeVideo);
+        el("annTitle").textContent = onCandidate
+          ? "标注此处 · 纠错当前候选"
+          : "标注此处 · 补标漏检";
+        el("annContext").textContent = onCandidate
+          ? "模型判断：" +
+            (m.record.hook_caption || m.record.category) +
+            " · 归属=" +
+            (m.uncertain ? "待确认" : "玩家") +
+            (m.record.weapons?.length ? " · 武器=" + m.record.weapons.join("/") : "") +
+            (m.rule_reason ? " · " + m.rule_reason : "")
+          : "当前暂停于原片 " + sec(nowT) + "s（整局任意位置均可直接标注漏检）";
+
+        const startDef = onCandidate
+          ? m.record.start_sec
+          : Math.max(0, nowT - 3.5);
+        const peakDef = onCandidate ? m.record.peak_moment_sec : nowT;
+        const endDef = onCandidate
+          ? m.record.end_sec
+          : Math.min(dur, nowT + 2.0);
+        el("annStart").value = sec(startDef);
+        el("annPeak").value = sec(peakDef);
+        el("annEnd").value = sec(endDef);
+        el("annWeapon").value = onCandidate ? m.record.weapons?.[0] || "" : "";
+        el("annNote").value = "";
+        el("annUndo").hidden = true;
+
+        if (onCandidate) {
+          el("annCaseType").value = "teammate_kill";
+          el("annAttr").value = "teammate";
+          el("annEvent").value = "knock";
+          el("annQuick").append(
+            btn(
+              "这次是队友击倒",
+              () => quickSaveAnnotation("teammate_kill", "teammate", "knock", false),
+              "accent",
+            ),
+            btn("非击杀误报", () =>
+              quickSaveAnnotation("false_positive", "none", "none", false),
+            ),
+            btn("规则误删(应归玩家)", () =>
+              quickSaveAnnotation("rule_over_rejected", "player", "knock", false),
+            ),
+            btn("确认模型正确", () =>
+              quickSaveAnnotation("confirm_correct", "player", "knock", false),
+            ),
+            btn("在此处标漏检·玩家击倒", () => {
+              el("annCaseType").value = "missed_player_kill";
+              el("annAttr").value = "player";
+              el("annEvent").value = "knock";
+              el("annStart").value = sec(Math.max(0, nowT - 3.5));
+              el("annPeak").value = sec(nowT);
+              el("annEnd").value = sec(Math.min(dur, nowT + 2.0));
+            }),
+          );
+        } else {
+          el("annCaseType").value = "missed_player_kill";
+          el("annAttr").value = "player";
+          el("annEvent").value = "knock";
+          el("annQuick").append(
+            btn(
+              "漏检 → 玩家击倒",
+              () => quickSaveAnnotation("missed_player_kill", "player", "knock", true),
+              "primary",
+            ),
+            btn("漏检 → 玩家淘汰", () =>
+              quickSaveAnnotation("missed_player_elim", "player", "elimination", true),
+            ),
+          );
+        }
+      }
+      renderVodTimeline();
+      renderAnnotations();
+    }
+
+    async function quickSaveAnnotation(caseType, attr, evType, isMissed) {
+      el("annCaseType").value = caseType;
+      el("annAttr").value = attr;
+      el("annEvent").value = evType;
+      await saveAnnotation(isMissed);
+    }
+
+    async function saveAnnotation(forceMissed = null) {
+      if (!activeVideo) throw Error("请先选择录像");
+      const caseType = el("annCaseType").value;
+      const m = current();
+      const isMissed =
+        forceMissed !== null
+          ? forceMissed
+          : caseType.startsWith("missed_") || !m || m.video_id !== activeVideo;
+      const payload = {
+        video_id: activeVideo,
+        asset_key: isMissed ? "" : m?.key || "",
+        source_time: (player.currentTime || 0) + offset,
+        start: Number(el("annStart").value),
+        peak: Number(el("annPeak").value),
+        end: Number(el("annEnd").value),
+        case_type: caseType,
+        is_missed: isMissed,
+        expected_attribution: el("annAttr").value,
+        expected_event_type: el("annEvent").value,
+        expected_weapon: el("annWeapon").value.trim(),
+        note: el("annNote").value.trim(),
+      };
+      let res;
+      if (editingAnnId != null) {
+        res = await apiPost("annotate-revise", { id: editingAnnId, ...payload });
+        const idx = annotations.findIndex((a) => a.id === editingAnnId);
+        if (idx >= 0) annotations[idx] = res.annotation;
+        msg("已修订标注 #" + editingAnnId);
+      } else {
+        res = await apiPost("annotate", payload);
+        annotations.push(res.annotation);
+        annotations.sort((a, b) => a.peak_sec - b.peak_sec || a.id - b.id);
+        editingAnnId = res.annotation.id;
+        el("annUndo").hidden = false;
+        msg("已保存标注 #" + res.annotation.id + "，可继续播放或点击时间轴标记回看");
+      }
+      renderVodTimeline();
+      renderAnnotations();
+    }
+
+    function jumpToAnnotation(ann) {
+      el("loopBounds").checked = false;
+      view(ann.video_id || activeVideo, ann.peak_sec, false, false);
+      openAnnotatePanel(ann);
+    }
+
+    function renderAnnotations() {
+      el("annCount").textContent = String(annotations.length);
+      if (!annotations.length) {
+        el("annList").replaceChildren(
+          node("small", "本局暂无标注。暂停在任意位置点击「标注此处 M」即可记录纠错或漏检。"),
+        );
+        return;
+      }
+      el("annList").replaceChildren(
+        ...annotations.map((ann) => {
+          const box = node("div", "");
+          box.className = "ann-card" + (editingAnnId === ann.id ? " selected" : "");
+          const title =
+            sec(ann.peak_sec) +
+            "s · " +
+            (caseLabels[ann.case_type] || ann.case_type) +
+            (ann.expected_weapon ? " · " + ann.expected_weapon : "");
+          box.append(
+            btn(title, () => jumpToAnnotation(ann)),
+            node(
+              "small",
+              "期望: " +
+                ann.expected_attribution +
+                (ann.expected_event_type ? "/" + ann.expected_event_type : "") +
+                " · 区间 " +
+                sec(ann.start_sec) +
+                "-" +
+                sec(ann.end_sec) +
+                "s" +
+                (ann.note ? " · " + ann.note : ""),
+            ),
+          );
+          return box;
+        }),
+      );
+    }
+
+    // ---------- Controls & Incremental Asset Updates ----------
+
     for (const [id, label, key] of [
       ["start", "入点", "I"],
       ["peak", "爆点", "P"],
@@ -913,49 +1490,46 @@
     function click(id, fn) {
       el(id).onclick = () => safe(fn);
     }
-    for (const id of ["filter", "kind", "sort", "search"])
-      el(id).oninput = () => {
-        draw();
-        if (!visible.some((m) => m.key === selected)) {
-          selected = null;
-          editing = null;
-          if (visible.length) select(visible[0]);
-          else draw();
-        }
-      };
-    el("source").onchange = () => {
-      selected = null;
-      editing = null;
-      draw();
-      if (visible.length) select(visible[0]);
-      else if (el("source").value !== "all") {
-        const id = Number(el("source").value),
-          v = state.videos.find((v) => v.id === id);
-        focusRecord(
-          {
-            start_sec: 0,
-            peak_moment_sec: 0,
-            end_sec: Math.min(v.duration_sec, 5),
-          },
-          id,
-          v.file_name,
-        );
-      }
+
+    for (const id of ["filter", "kind", "weapon", "sort"]) {
+      el(id).onchange = () => safe(() => loadAssets(1, { autoSelect: true }));
+    }
+    el("search").oninput = () => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(
+        () => safe(() => loadAssets(1, { autoSelect: true })),
+        180,
+      );
     };
+    el("source").onchange = () =>
+      safe(async () => {
+        selected = null;
+        editing = null;
+        editingAnnId = null;
+        el("annotatePanel").hidden = true;
+        await loadAssets(1, { autoSelect: true });
+      });
     el("project").onchange = () => {
       projectId = Number(el("project").value);
       editing = null;
-      draw();
+      renderCutList();
+      renderButtons();
     };
+    click("prevPage", () => loadAssets(Math.max(1, pageData.page - 1), { autoSelect: true }));
+    click("nextPage", () => loadAssets(pageData.page + 1, { autoSelect: true }));
+
     for (const [id, top] of [
       ["create", false],
       ["top", true],
     ])
       click(id, async () => {
-        projectId = await change("list", { name: el("name").value, top });
+        const res = await apiPost("list", { name: el("name").value, top });
         el("name").value = "";
-        await refresh();
+        updateLocalCutList(res.list);
+        renderCutList();
+        renderButtons();
       });
+
     click("replay", () => {
       view(
         activeVideo,
@@ -973,67 +1547,195 @@
       );
     });
     click("compat", () => view(activeVideo, bounds().start, true, true));
+
+    function applySingleAssetUpdate(updatedAsset) {
+      if (!updatedAsset) return;
+      const idx = visible.findIndex((a) => a.key === updatedAsset.key);
+      if (idx >= 0) visible[idx] = updatedAsset;
+      renderQueue();
+      renderButtons();
+    }
+
     click("save", async () => {
       if (editing) {
-        await change("trim", {
+        const res = await apiPost("trim", {
           list_id: projectId,
           index: editing.index,
           revision: editing.revision,
           ...bounds(),
         });
-        editing.revision = proj().revision;
-      } else await change("edit", { key: selected, ...bounds() });
+        updateLocalCutList(res.list);
+        editing.revision = res.list.revision;
+        renderCutList();
+      } else {
+        const res = await apiPost("edit", { key: selected, ...bounds() });
+        applySingleAssetUpdate(res.asset);
+      }
       msg("已保存切点");
     });
-    async function status(value, advance) {
+
+    function assetMatchesCurrentFilter(asset) {
+      const f = el("filter").value;
+      if (f === "rejected") return asset.status === "rejected";
+      if (asset.status === "rejected") return false;
+      if (f === "star") return asset.status === "star";
+      if (f === "uncertain") return Boolean(asset.uncertain);
+      if (f === "rec") return Boolean(asset.recommended);
+      return true;
+    }
+
+    async function setStatus(value, advance) {
       const m = current();
       if (!m) return;
-      const index = visible.findIndex((a) => a.key === selected),
-        next = visible[index + 1];
+      const idx = visible.findIndex((a) => a.key === selected);
       const prev = { key: m.key, status: m.status };
-      await change("edit", { key: m.key, status: value });
+      const wasUncertain = Boolean(m.uncertain && m.status !== "rejected");
+      const res = await apiPost("edit", { key: m.key, status: value });
+      const updated = res.asset;
+      const isUncertain = Boolean(updated.uncertain && updated.status !== "rejected");
+      if (wasUncertain !== isUncertain) {
+        pageData.uncertain += isUncertain ? 1 : -1;
+      }
       last = prev;
-      if (advance && next) select(next);
-      else {
-        draw();
-        if (advance) msg("已到队列末尾");
+
+      const stillMatches = assetMatchesCurrentFilter(updated);
+      let nextItem = null;
+      if (stillMatches) {
+        visible[idx] = updated;
+        nextItem = visible[idx + 1] || null;
+      } else {
+        visible.splice(idx, 1);
+        pageData.filtered = Math.max(0, pageData.filtered - 1);
+        nextItem = visible[idx] || visible[idx - 1] || null;
+      }
+
+      if (advance) {
+        if (nextItem) {
+          await select(nextItem, true);
+        } else if (pageData.has_more) {
+          await loadAssets(pageData.page + 1, { autoSelect: true });
+        } else {
+          if (!stillMatches) selected = null;
+          renderQueue();
+          renderButtons();
+          msg("已到队列末尾");
+        }
+      } else {
+        if (!stillMatches && nextItem) await select(nextItem, false);
+        else {
+          renderQueue();
+          renderButtons();
+        }
       }
     }
+
     click("star", () =>
-      status(current().status === "star" ? "new" : "star", false),
+      setStatus(current().status === "star" ? "new" : "star", false),
     );
     click("next", () =>
-      status(current().status === "star" ? "star" : "seen", true),
+      setStatus(current().status === "star" ? "star" : "seen", true),
     );
-    click("reject", () => status("rejected", true));
-    click("confirm", () => change("edit", { key: selected, confirm: true }));
+    click("reject", () => setStatus("rejected", true));
+    click("confirm", async () => {
+      const m = current();
+      const wasUnc = Boolean(m?.uncertain && m?.status !== "rejected");
+      const res = await apiPost("edit", { key: selected, confirm: true });
+      if (wasUnc) pageData.uncertain = Math.max(0, pageData.uncertain - 1);
+      if (assetMatchesCurrentFilter(res.asset)) {
+        applySingleAssetUpdate(res.asset);
+      } else {
+        const idx = visible.findIndex((a) => a.key === res.asset.key);
+        if (idx >= 0) visible.splice(idx, 1);
+        pageData.filtered = Math.max(0, pageData.filtered - 1);
+        if (visible[idx] || visible[idx - 1]) await select(visible[idx] || visible[idx - 1], false);
+        else {
+          selected = null;
+          renderQueue();
+          renderButtons();
+        }
+      }
+      msg("已确认归属");
+    });
     click("undo", async () => {
       const prev = last;
-      await change("edit", prev);
+      const res = await apiPost("edit", prev);
       last = null;
-      select(state.assets.find((m) => m.key === prev.key));
+      const idx = visible.findIndex((a) => a.key === res.asset.key);
+      if (idx >= 0) {
+        visible[idx] = res.asset;
+        await select(res.asset, false);
+      } else {
+        await loadAssets(pageData.page);
+        const found = visible.find((a) => a.key === res.asset.key);
+        if (found) await select(found, false);
+      }
     });
-    click("add", () =>
-      change("append", {
-        list_id: projectId,
-        revision: proj().revision,
+    click("add", async () => {
+      const p = proj();
+      const res = await apiPost("append", {
+        list_id: p.id,
+        revision: p.revision,
         key: selected,
-      }).then(() => msg("已加入剪辑单")),
-    );
+      });
+      updateLocalCutList(res.list);
+      renderCutList();
+      msg("已加入剪辑单");
+    });
+
     for (const [id, op] of [
       ["manual", "manual"],
       ["windowBtn", "window"],
     ])
       click(id, async () => {
         if (!activeVideo) throw Error("请先选择录像");
-        const key = await change(op, {
+        const res = await apiPost(op, {
           video_id: activeVideo,
           title: el("caption").value,
           ...bounds(),
         });
-        if (key) select(state.assets.find((m) => m.key === key));
+        if (res.asset) {
+          visible.unshift(res.asset);
+          pageData.total += 1;
+          pageData.filtered += 1;
+          await select(res.asset, false);
+        } else if (res.window) {
+          windows.push(res.window);
+          windows.sort((a, b) => a.start - b.start);
+          renderWindows();
+          renderVodTimeline();
+        }
         msg("已保存");
       });
+
+    click("annotateBtn", () => openAnnotatePanel(null));
+    click("annClose", () => {
+      el("annotatePanel").hidden = true;
+      editingAnnId = null;
+      renderVodTimeline();
+      renderAnnotations();
+    });
+    click("annUseStart", () => {
+      el("annStart").value = sec((player.currentTime || 0) + offset);
+    });
+    click("annUsePeak", () => {
+      el("annPeak").value = sec((player.currentTime || 0) + offset);
+    });
+    click("annUseEnd", () => {
+      el("annEnd").value = sec((player.currentTime || 0) + offset);
+    });
+    click("annSave", () => saveAnnotation());
+    click("annUndo", async () => {
+      if (editingAnnId == null) return;
+      await apiPost("annotate-undo", { id: editingAnnId });
+      annotations = annotations.filter((a) => a.id !== editingAnnId);
+      const undoneId = editingAnnId;
+      editingAnnId = null;
+      el("annotatePanel").hidden = true;
+      renderVodTimeline();
+      renderAnnotations();
+      msg("已撤销标注 #" + undoneId + "（修订历史已保留）");
+    });
+
     document.onkeydown = (e) => {
       if (
         e.target.matches("input,select,textarea") ||
@@ -1044,19 +1746,20 @@
         return;
       const k = e.key.toLowerCase(),
         cut = { i: "start", p: "peak", o: "end" }[k],
-        action = { k: "star", x: "next", z: "undo" }[k];
+        action = { k: "star", x: "next", z: "undo", m: "annotateBtn" }[k];
       if (cut) {
         el(cut).value = sec(player.currentTime + offset);
         timeline();
       }
       if (action && !el(action).disabled) el(action).click();
     };
+
     safe(async () => {
-      await refresh();
-      if (visible.length) select(visible[0], false);
-      else if (state.videos.length) {
-        el("source").value = state.videos[0].id;
-        el("source").onchange();
+      await loadBootstrap();
+      await loadAssets(1, { autoSelect: true });
+      if (!visible.length && boot.videos.length) {
+        el("source").value = String(boot.videos[0].id);
+        await openFullVideoBrowse(boot.videos[0].id);
       }
     });
   </script>

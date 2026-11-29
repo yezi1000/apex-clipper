@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
-from .materials import REVIEW_SCHEMA
+from .materials import REVIEW_SCHEMA, migrate_review_assets_if_needed, sync_video_assets_conn
 from .pricing import TokenUsage
 from .schemas import HighlightRecord, KillEvent
 
@@ -97,14 +98,21 @@ class HighlightDatabase:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(self.db_path, timeout=15.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
-        return conn
+        conn.execute("PRAGMA busy_timeout = 5000;")
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode = WAL;")
             conn.executescript(SCHEMA_SQL + REVIEW_SCHEMA)
             # SQLite requires a table rebuild to make the legacy unique path nullable.
             conn.execute("PRAGMA foreign_keys = OFF")
@@ -121,6 +129,19 @@ class HighlightDatabase:
                 conn.execute("ALTER TABLE new_source_videos RENAME TO source_videos")
             if "response_status" not in {r["name"] for r in conn.execute("PRAGMA table_info(scan_usage)")}:
                 conn.execute("ALTER TABLE scan_usage ADD COLUMN response_status TEXT NOT NULL DEFAULT 'unknown'")
+            rw_cols = {r["name"] for r in conn.execute("PRAGMA table_info(review_windows)")}
+            for col_name, col_ddl in (
+                ("raw_result", "TEXT"),
+                ("rule_result", "TEXT"),
+                ("model", "TEXT NOT NULL DEFAULT ''"),
+                ("prompt_version", "TEXT NOT NULL DEFAULT ''"),
+                ("schema_version", "TEXT NOT NULL DEFAULT ''"),
+                ("rule_version", "TEXT NOT NULL DEFAULT ''"),
+                ("analyzed_at", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col_name not in rw_cols:
+                    conn.execute(f"ALTER TABLE review_windows ADD COLUMN {col_name} {col_ddl}")
+            migrate_review_assets_if_needed(conn)
 
     def get_scanned_video(self, file_hash: str) -> Optional[dict[str, Any]]:
         with self._connect() as conn:
@@ -165,6 +186,7 @@ class HighlightDatabase:
                 if row["file_path"] != path_str:
                     conn.execute("UPDATE highlights SET source_video = ?, video_name = ? WHERE video_id = ?",
                                  (path_str, file_path.name, video_id))
+                    sync_video_assets_conn(conn, video_id)
                 if rescan:
                     conn.execute("UPDATE review_windows SET pending=1 WHERE video_id=?", (video_id,))
                     conn.execute("UPDATE source_videos SET scan_complete = 0 WHERE id = ?", (video_id,))
@@ -254,6 +276,7 @@ class HighlightDatabase:
                 (video_id,),
             ).fetchone()["c"]
             conn.execute("UPDATE source_videos SET highlight_count = ?, scanned_at = ?, scan_complete = 1 WHERE id = ?", (int(cnt), now, video_id))
+            sync_video_assets_conn(conn, video_id)
         return saved
 
     def update_archive_path(self, highlight_id: int, archive_path: str) -> None:
@@ -300,6 +323,309 @@ class HighlightDatabase:
                     now,
                 ),
             )
+
+    def get_coarse_chunk(
+        self,
+        *,
+        file_hash: str,
+        start_sec: float,
+        end_sec: float,
+        proxy_signature: str,
+        model: str,
+        prompt_version: str,
+        schema_version: str,
+        coarse_signature: str,
+    ) -> Optional[dict[str, Any]]:
+        start_r = round(float(start_sec), 3)
+        end_r = round(float(end_sec), 3)
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM coarse_chunks
+                WHERE file_hash = ?
+                  AND start_sec = ?
+                  AND end_sec = ?
+                  AND proxy_signature = ?
+                  AND model = ?
+                  AND prompt_version = ?
+                  AND schema_version = ?
+                  AND coarse_signature = ?
+                LIMIT 1
+                """,
+                (
+                    file_hash,
+                    start_r,
+                    end_r,
+                    proxy_signature,
+                    model,
+                    prompt_version,
+                    schema_version,
+                    coarse_signature,
+                ),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def mark_coarse_chunk_reused(self, chunk_id: int) -> None:
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE coarse_chunks SET reuse_count = reuse_count + 1, last_reused_at = ? WHERE id = ?",
+                (now, int(chunk_id)),
+            )
+
+    def save_coarse_chunk(
+        self,
+        *,
+        video_id: int,
+        file_hash: str,
+        chunk_index: int,
+        start_sec: float,
+        end_sec: float,
+        duration_sec: float,
+        proxy_signature: str,
+        model: str,
+        prompt_version: str,
+        schema_version: str,
+        coarse_signature: str,
+        result_json: str,
+        skipped_silence: bool = False,
+    ) -> int:
+        now = _utc_now_iso()
+        start_r = round(float(start_sec), 3)
+        end_r = round(float(end_sec), 3)
+        dur_r = round(float(duration_sec), 3)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                INSERT INTO coarse_chunks (
+                    video_id, file_hash, chunk_index, start_sec, end_sec, duration_sec,
+                    proxy_signature, model, prompt_version, schema_version, coarse_signature,
+                    skipped_silence, result_json, reuse_count, created_at, last_reused_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '')
+                ON CONFLICT(file_hash, start_sec, end_sec, coarse_signature) DO UPDATE SET
+                    video_id = excluded.video_id,
+                    chunk_index = excluded.chunk_index,
+                    duration_sec = excluded.duration_sec,
+                    proxy_signature = excluded.proxy_signature,
+                    model = excluded.model,
+                    prompt_version = excluded.prompt_version,
+                    schema_version = excluded.schema_version,
+                    skipped_silence = excluded.skipped_silence,
+                    result_json = excluded.result_json,
+                    created_at = excluded.created_at
+                """,
+                (
+                    video_id,
+                    file_hash,
+                    int(chunk_index),
+                    start_r,
+                    end_r,
+                    dur_r,
+                    proxy_signature,
+                    model,
+                    prompt_version,
+                    schema_version,
+                    coarse_signature,
+                    int(skipped_silence),
+                    result_json,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                """
+                SELECT id FROM coarse_chunks
+                WHERE file_hash = ? AND start_sec = ? AND end_sec = ? AND coarse_signature = ?
+                """,
+                (file_hash, start_r, end_r, coarse_signature),
+            ).fetchone()
+            return int(row["id"])
+
+    def clear_coarse_chunks(self, file_hash: str, *, coarse_signature: Optional[str] = None) -> int:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if coarse_signature is not None:
+                cur = conn.execute(
+                    "DELETE FROM coarse_chunks WHERE file_hash = ? AND coarse_signature = ?",
+                    (file_hash, coarse_signature),
+                )
+            else:
+                cur = conn.execute("DELETE FROM coarse_chunks WHERE file_hash = ?", (file_hash,))
+            return int(cur.rowcount)
+
+    def record_upload(
+        self,
+        *,
+        video_id: Optional[int],
+        video_name: str,
+        file_hash: str,
+        stage: str,
+        proxy_key: str,
+        proxy_path: str,
+        bytes_uploaded: int,
+        is_duplicate: bool = False,
+        remote_name: str = "",
+        reason: str = "initial",
+    ) -> bool:
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            effective_dup = bool(is_duplicate)
+            effective_reason = reason
+            if not effective_dup and file_hash and proxy_key:
+                prior = conn.execute(
+                    """
+                    SELECT 1 FROM scan_uploads
+                    WHERE file_hash = ? AND stage = ? AND proxy_key = ?
+                    LIMIT 1
+                    """,
+                    (file_hash, stage, proxy_key),
+                ).fetchone()
+                if prior is not None:
+                    effective_dup = True
+                    if effective_reason == "initial":
+                        effective_reason = "rescan_reupload"
+            conn.execute(
+                """
+                INSERT INTO scan_uploads (
+                    video_id, video_name, file_hash, stage, proxy_key, proxy_path,
+                    bytes_uploaded, is_duplicate, remote_name, reason, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    video_id,
+                    video_name,
+                    file_hash,
+                    stage,
+                    proxy_key,
+                    proxy_path,
+                    int(max(0, bytes_uploaded)),
+                    int(effective_dup),
+                    remote_name,
+                    effective_reason,
+                    now,
+                ),
+            )
+            return effective_dup
+
+    def get_transfer_stats(self, video_id: Optional[int] = None) -> dict[str, Any]:
+        with self._connect() as conn:
+            if video_id is not None:
+                up_tot = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS upload_count,
+                        COALESCE(SUM(bytes_uploaded), 0) AS uploaded_bytes,
+                        COALESCE(SUM(is_duplicate), 0) AS duplicate_uploads
+                    FROM scan_uploads
+                    WHERE video_id = ?
+                    """,
+                    (video_id,),
+                ).fetchone()
+                reuse_tot = conn.execute(
+                    "SELECT COALESCE(SUM(reuse_count), 0) AS reused_chunks FROM coarse_chunks WHERE video_id = ?",
+                    (video_id,),
+                ).fetchone()
+                stage_rows = conn.execute(
+                    """
+                    SELECT
+                        stage,
+                        COUNT(*) AS upload_count,
+                        COALESCE(SUM(bytes_uploaded), 0) AS uploaded_bytes,
+                        COALESCE(SUM(is_duplicate), 0) AS duplicate_uploads
+                    FROM scan_uploads
+                    WHERE video_id = ?
+                    GROUP BY stage
+                    ORDER BY uploaded_bytes DESC
+                    """,
+                    (video_id,),
+                ).fetchall()
+                video_rows = conn.execute(
+                    """
+                    SELECT
+                        sv.id AS video_id,
+                        sv.file_name AS video_name,
+                        COALESCE(u.upload_count, 0) AS upload_count,
+                        COALESCE(u.uploaded_bytes, 0) AS uploaded_bytes,
+                        COALESCE(u.duplicate_uploads, 0) AS duplicate_uploads,
+                        COALESCE(c.reused_chunks, 0) AS reused_chunks
+                    FROM source_videos sv
+                    LEFT JOIN (
+                        SELECT video_id, COUNT(*) AS upload_count,
+                               SUM(bytes_uploaded) AS uploaded_bytes,
+                               SUM(is_duplicate) AS duplicate_uploads
+                        FROM scan_uploads
+                        GROUP BY video_id
+                    ) u ON u.video_id = sv.id
+                    LEFT JOIN (
+                        SELECT video_id, SUM(reuse_count) AS reused_chunks
+                        FROM coarse_chunks
+                        GROUP BY video_id
+                    ) c ON c.video_id = sv.id
+                    WHERE sv.id = ?
+                    """,
+                    (video_id,),
+                ).fetchall()
+            else:
+                up_tot = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS upload_count,
+                        COALESCE(SUM(bytes_uploaded), 0) AS uploaded_bytes,
+                        COALESCE(SUM(is_duplicate), 0) AS duplicate_uploads
+                    FROM scan_uploads
+                    """
+                ).fetchone()
+                reuse_tot = conn.execute(
+                    "SELECT COALESCE(SUM(reuse_count), 0) AS reused_chunks FROM coarse_chunks"
+                ).fetchone()
+                stage_rows = conn.execute(
+                    """
+                    SELECT
+                        stage,
+                        COUNT(*) AS upload_count,
+                        COALESCE(SUM(bytes_uploaded), 0) AS uploaded_bytes,
+                        COALESCE(SUM(is_duplicate), 0) AS duplicate_uploads
+                    FROM scan_uploads
+                    GROUP BY stage
+                    ORDER BY uploaded_bytes DESC
+                    """
+                ).fetchall()
+                video_rows = conn.execute(
+                    """
+                    SELECT
+                        sv.id AS video_id,
+                        sv.file_name AS video_name,
+                        COALESCE(u.upload_count, 0) AS upload_count,
+                        COALESCE(u.uploaded_bytes, 0) AS uploaded_bytes,
+                        COALESCE(u.duplicate_uploads, 0) AS duplicate_uploads,
+                        COALESCE(c.reused_chunks, 0) AS reused_chunks
+                    FROM source_videos sv
+                    LEFT JOIN (
+                        SELECT video_id, COUNT(*) AS upload_count,
+                               SUM(bytes_uploaded) AS uploaded_bytes,
+                               SUM(is_duplicate) AS duplicate_uploads
+                        FROM scan_uploads
+                        GROUP BY video_id
+                    ) u ON u.video_id = sv.id
+                    LEFT JOIN (
+                        SELECT video_id, SUM(reuse_count) AS reused_chunks
+                        FROM coarse_chunks
+                        GROUP BY video_id
+                    ) c ON c.video_id = sv.id
+                    WHERE COALESCE(u.upload_count, 0) > 0 OR COALESCE(c.reused_chunks, 0) > 0
+                    ORDER BY uploaded_bytes DESC, sv.id ASC
+                    """
+                ).fetchall()
+
+        return {
+            "upload_count": int(up_tot["upload_count"]),
+            "uploaded_bytes": int(up_tot["uploaded_bytes"]),
+            "duplicate_uploads": int(up_tot["duplicate_uploads"]),
+            "reused_chunks": int(reuse_tot["reused_chunks"]),
+            "by_stage": [dict(r) for r in stage_rows],
+            "by_video": [dict(r) for r in video_rows],
+        }
 
     def _row_to_record(self, row: sqlite3.Row) -> HighlightRecord:
         kills_raw = json.loads(row["kills_json"] or "[]")
@@ -466,6 +792,7 @@ class HighlightDatabase:
                 "cost_cny": round(float(usage_tot["cost_cny"]), 2),
                 "by_model": [dict(r) for r in usage_by_model],
             },
+            "transfer": self.get_transfer_stats(),
         }
 
     def export_json(self, output_path: str | Path) -> Path:

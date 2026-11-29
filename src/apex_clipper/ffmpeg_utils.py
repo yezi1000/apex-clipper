@@ -16,6 +16,8 @@ import numpy as np
 
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".flv", ".ts", ".webm", ".m4v"}
+COARSE_PROXY_VERSION = "coarse_v2"
+COARSE_PROXY_CRF = 30
 
 
 @dataclass
@@ -283,7 +285,7 @@ def make_coarse_chunks(
 ) -> list[ProxyChunk]:
     """Split a long VOD into overlapped low-bitrate proxy chunks with burned-in timecode for Stage 1."""
     ensure_ffmpeg_available()
-    chunk_dir = cache_dir / video_hash / "coarse_v2"
+    chunk_dir = cache_dir / video_hash / COARSE_PROXY_VERSION
     chunk_dir.mkdir(parents=True, exist_ok=True)
 
     duration = meta.duration_sec
@@ -329,7 +331,7 @@ def make_coarse_chunks(
                 "-preset",
                 "ultrafast",
                 "-crf",
-                "30",
+                str(COARSE_PROXY_CRF),
                 "-pix_fmt",
                 "yuv420p",
             ]

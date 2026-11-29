@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
+from .attribution import evaluate_fine_result
 from .materials import save_analysis, scene_records, store_windows, windows_for
 from .config import AppConfig
 from .database import HighlightDatabase
@@ -18,6 +19,7 @@ from .ffmpeg_utils import (
 )
 from .prompts import (
     COARSE_SYSTEM_PROMPT,
+    FINE_PROMPT_VERSION,
     FINE_SYSTEM_PROMPT,
     build_coarse_user_prompt,
     build_fine_user_prompt,
@@ -25,6 +27,7 @@ from .prompts import (
 from .scanner import merge_candidate_intervals
 from .schemas import (
     CoarseScanResult,
+    FINE_SCHEMA_VERSION,
     FineScanResult,
     HighlightRecord,
     inlined_json_schema,
@@ -313,9 +316,22 @@ def import_fine_results(
             if not 0 <= iv_start < iv_end <= meta.duration_sec + 0.01:
                 raise ValueError("精析区间超出原片")
             iv_end = min(meta.duration_sec, iv_end)
-            parsed = FineScanResult.model_validate(iv)
-            save_analysis(db, video_id, iv_start, iv_end, parsed)
-            for valid, record in scene_records(vp, iv_start, iv_end, parsed):
+            raw_parsed = FineScanResult.model_validate(iv)
+            evaluation = evaluate_fine_result(raw_parsed, window_start=iv_start, window_end=iv_end)
+            save_analysis(
+                db,
+                video_id,
+                iv_start,
+                iv_end,
+                evaluation.resolved_result,
+                raw_result=raw_parsed,
+                evaluation=evaluation,
+                model=str(iv.get("model") or v_entry.get("model") or "antigravity"),
+                prompt_version=str(iv.get("prompt_version") or FINE_PROMPT_VERSION),
+                schema_version=FINE_SCHEMA_VERSION,
+                rule_version=evaluation.rule_version,
+            )
+            for valid, record in scene_records(vp, iv_start, iv_end, evaluation.resolved_result):
                 if valid and record.score >= score_cutoff:
                     fine_records.append(record)
 
