@@ -514,6 +514,14 @@ def test_r2_p2_upload_traffic_scoped_to_evaluated_scan_batch_not_summed_across_r
         strategy="cloud",
         intervals=[MergedInterval(start_sec=2.0, end_sec=8.0, briefs=["new"])],
     )
+    store_windows(
+        db,
+        vid,
+        [MergedInterval(start_sec=2.0, end_sec=8.0, briefs=["new"])],
+        reset=True,
+        source_strategy="cloud",
+        coarse_run_id="run_new",
+    )
     db.record_upload(
         video_id=vid,
         video_name=vod.name,
@@ -533,6 +541,14 @@ def test_r2_p2_upload_traffic_scoped_to_evaluated_scan_batch_not_summed_across_r
         proxy_path="cand_000_2_8.mp4",
         bytes_uploaded=8 * 1024 * 1024,
         scan_run_id="run_new",
+    )
+    save_analysis(
+        db,
+        vid,
+        2.0,
+        8.0,
+        FineScanResult(events=[], highlights=[]),
+        hint="new",
     )
 
     rep_batch = benchmark_local_hybrid_against_db(db, cases_path, run_fine=False)

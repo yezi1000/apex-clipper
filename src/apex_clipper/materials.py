@@ -262,9 +262,14 @@ def record_coarse_batch(
     intervals,
     params: Optional[dict] = None,
 ) -> None:
-    """Persist an immutable snapshot of one coarse scan batch (strategy + windows + params)."""
+    """Persist a snapshot of one coarse scan batch (strategy + per-window completion state + params)."""
     win_list = [
-        {"start": round(float(iv.start_sec), 3), "end": round(float(iv.end_sec), 3), "hint": iv.hint}
+        {
+            "start": round(float(iv.start_sec), 3),
+            "end": round(float(iv.end_sec), 3),
+            "hint": iv.hint,
+            "fine_done": False,
+        }
         for iv in intervals
     ]
     with db._connect() as conn:
@@ -282,6 +287,58 @@ def record_coarse_batch(
                 json.dumps(win_list, ensure_ascii=False),
                 _now_iso(),
             ),
+        )
+
+
+def _mark_coarse_batch_window_done_conn(
+    conn,
+    *,
+    video_id: int,
+    run_id: str,
+    start_r: float,
+    end_r: float,
+) -> None:
+    """Mark the matching window inside coarse_scan_batches.windows_json as fine_done=True."""
+    row = None
+    if run_id:
+        row = conn.execute(
+            "SELECT run_id, windows_json FROM coarse_scan_batches WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+    else:
+        rows = conn.execute(
+            """
+            SELECT run_id, windows_json FROM coarse_scan_batches
+            WHERE video_id = ?
+            ORDER BY created_at DESC, rowid DESC
+            """,
+            (int(video_id),),
+        ).fetchall()
+        for cand in rows:
+            wins = json.loads(cand["windows_json"] or "[]")
+            if any(
+                round(float(w.get("start", -1.0)), 3) == start_r
+                and round(float(w.get("end", -1.0)), 3) == end_r
+                for w in wins
+            ):
+                row = cand
+                break
+    if row is None:
+        return
+    wins = json.loads(row["windows_json"] or "[]")
+    changed = False
+    for w in wins:
+        if (
+            round(float(w.get("start", -1.0)), 3) == start_r
+            and round(float(w.get("end", -1.0)), 3) == end_r
+            and not w.get("fine_done")
+        ):
+            w["fine_done"] = True
+            changed = True
+    if changed:
+        conn.execute(
+            "UPDATE coarse_scan_batches SET windows_json = ? WHERE run_id = ?",
+            (json.dumps(wins, ensure_ascii=False), str(row["run_id"])),
         )
 
 
@@ -391,6 +448,18 @@ def save_analysis(
                 (video_id, start_r, end_r),
             ).fetchone()
             target_window_id = int(row["id"])
+
+        rw_run = conn.execute(
+            "SELECT coarse_run_id FROM review_windows WHERE id=?",
+            (target_window_id,),
+        ).fetchone()
+        _mark_coarse_batch_window_done_conn(
+            conn,
+            video_id=int(video_id),
+            run_id=str((rw_run["coarse_run_id"] if rw_run is not None else "") or ""),
+            start_r=start_r,
+            end_r=end_r,
+        )
 
         conn.execute("DELETE FROM window_events WHERE window_id=?", (target_window_id,))
         for item in ev.events:

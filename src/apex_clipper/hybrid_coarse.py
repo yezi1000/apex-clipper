@@ -626,6 +626,7 @@ def _batch_cloud_upload_breakdown(
     coarse_measured_bytes = 0
     coarse_measured_vids = 0
     coarse_est_bytes = 0
+    coarse_comparable_bytes = 0
     fine_measured_bytes = 0
     fine_measured_vids = 0
     pending_fine_est_bytes = 0
@@ -644,8 +645,17 @@ def _batch_cloud_upload_breakdown(
         v_coarse_measured: Optional[int] = None
         v_fine_measured = 0
         v_fine_cnt = 0
+        v_fine_distinct_proxies = 0
+        batch_win_meta: Optional[list[dict[str, Any]]] = None
 
         if run_id:
+            b_row = conn.execute(
+                "SELECT windows_json FROM coarse_scan_batches WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if b_row is not None:
+                batch_win_meta = json.loads(b_row["windows_json"] or "[]")
+
             c_row = conn.execute(
                 """
                 SELECT COALESCE(SUM(bytes_uploaded), 0) AS total_bytes, COUNT(*) AS cnt
@@ -661,13 +671,16 @@ def _batch_cloud_upload_breakdown(
 
             f_row = conn.execute(
                 """
-                SELECT COALESCE(SUM(bytes_uploaded), 0) AS total_bytes, COUNT(*) AS cnt
+                SELECT COALESCE(SUM(bytes_uploaded), 0) AS total_bytes,
+                       COUNT(*) AS cnt,
+                       COUNT(DISTINCT proxy_key) AS distinct_proxies
                 FROM scan_uploads
                 WHERE file_hash = ? AND scan_run_id = ? AND stage = 'stage2_fine'
                 """,
                 (vh, run_id),
             ).fetchone()
             v_fine_cnt = int(f_row["cnt"] or 0)
+            v_fine_distinct_proxies = int(f_row["distinct_proxies"] or 0)
             if v_fine_cnt > 0:
                 v_fine_measured = int(f_row["total_bytes"] or 0)
                 fine_measured_bytes += v_fine_measured
@@ -676,26 +689,46 @@ def _batch_cloud_upload_breakdown(
         if len(wins) == 0:
             v_pending_sec = 0.0
             v_fine_complete = True
-        elif v_fine_cnt == 0:
-            v_pending_sec = win_sec
-            v_fine_complete = False
         else:
             vid = video_ids_by_hash.get(vh)
-            pending_sum = 0.0
+            rw_status: dict[tuple[float, float], int] = {}
             if vid is not None and run_id:
-                p_rows = conn.execute(
+                rw_rows = conn.execute(
                     """
-                    SELECT start, end FROM review_windows
-                    WHERE video_id = ? AND manual = 0 AND coarse_run_id = ? AND pending = 1
+                    SELECT start, end, pending FROM review_windows
+                    WHERE video_id = ? AND manual = 0 AND coarse_run_id = ?
                     """,
                     (int(vid), run_id),
                 ).fetchall()
-                pending_sum = sum(max(0.0, float(r["end"]) - float(r["start"])) for r in p_rows)
-            if pending_sum > 0:
-                v_pending_sec = pending_sum
+                for r in rw_rows:
+                    rw_status[(round(float(r["start"]), 3), round(float(r["end"]), 3))] = int(r["pending"])
+
+            has_explicit_done = (
+                batch_win_meta is not None
+                and len(batch_win_meta) == len(wins)
+                and all("fine_done" in w for w in batch_win_meta)
+            )
+            if has_explicit_done and batch_win_meta is not None:
+                v_pending_sec = 0.0
+                for w in batch_win_meta:
+                    ws_k = round(float(w["start"]), 3)
+                    we_k = round(float(w["end"]), 3)
+                    # Authoritative per-window completion: fine_done in batch snapshot, or live review_windows pending==0
+                    done = bool(w.get("fine_done")) or rw_status.get((ws_k, we_k)) == 0
+                    if not done:
+                        v_pending_sec += max(0.0, we_k - ws_k)
+                v_fine_complete = v_pending_sec <= 0.0 and v_fine_cnt > 0
+            elif rw_status:
+                v_pending_sec = sum(
+                    max(0.0, we_k - ws_k) for (ws_k, we_k), pend in rw_status.items() if pend != 0
+                )
+                v_fine_complete = v_pending_sec <= 0.0 and v_fine_cnt > 0
+            elif v_fine_distinct_proxies == 0:
+                v_pending_sec = win_sec
                 v_fine_complete = False
-            elif v_fine_cnt < len(wins):
-                v_pending_sec = win_sec * (1.0 - v_fine_cnt / len(wins))
+            elif v_fine_distinct_proxies < len(wins):
+                # Legacy batch without per-window fine_done: use distinct proxy count (retries never inflate done count)
+                v_pending_sec = win_sec * (1.0 - v_fine_distinct_proxies / len(wins))
                 v_fine_complete = False
             else:
                 v_pending_sec = 0.0
@@ -703,13 +736,11 @@ def _batch_cloud_upload_breakdown(
 
         if not v_fine_complete:
             all_fine_complete = False
+        v_coarse_comp = v_coarse_measured if v_coarse_measured is not None else v_coarse_est
+        coarse_comparable_bytes += v_coarse_comp
         v_pending_est = int(v_pending_sec * 0.35 * mib)
         pending_fine_est_bytes += v_pending_est
-        total_comparable_bytes += (
-            (v_coarse_measured if v_coarse_measured is not None else v_coarse_est)
-            + v_fine_measured
-            + v_pending_est
-        )
+        total_comparable_bytes += v_coarse_comp + v_fine_measured + v_pending_est
 
     n_vids = len(participating_hashes)
     all_coarse_measured = n_vids > 0 and coarse_measured_vids == n_vids
@@ -744,6 +775,8 @@ def _batch_cloud_upload_breakdown(
         "coarse_measured_bytes": coarse_measured_bytes,
         "coarse_measured_vids": coarse_measured_vids,
         "all_coarse_measured": all_coarse_measured,
+        "any_coarse_measured": any_coarse_measured,
+        "coarse_comparable_bytes": coarse_comparable_bytes,
         "fine_measured_bytes": fine_measured_bytes,
         "pending_fine_est_bytes": pending_fine_est_bytes,
         "total_comparable_bytes": total_comparable_bytes,
@@ -1113,11 +1146,18 @@ def benchmark_local_hybrid_against_db(
     )
 
     coarse_measured_all = cloud_upload_info["all_coarse_measured"]
+    any_coarse_measured = cloud_upload_info["any_coarse_measured"]
     scoped_coarse_measured = cloud_upload_info["coarse_measured_bytes"]
-    cloud_total_bytes = (scoped_coarse_measured if coarse_measured_all else est_cloud_coarse_bytes) + cloud_fine_bytes
-    cloud_source = "measured" if coarse_measured_all else "estimated_coarse_plus_measured_fine"
+    coarse_comparable_bytes = cloud_upload_info["coarse_comparable_bytes"]
+    cloud_total_bytes = coarse_comparable_bytes + cloud_fine_bytes
+    if coarse_measured_all:
+        cloud_source = "measured"
+    elif any_coarse_measured:
+        cloud_source = "partial_measured_coarse_plus_measured_fine"
+    else:
+        cloud_source = "estimated_coarse_plus_measured_fine"
     cloud_e2e_breakdown = {
-        "coarse_measured_mb": round(scoped_coarse_measured / mib, 3) if coarse_measured_all else None,
+        "coarse_measured_mb": round(scoped_coarse_measured / mib, 3) if any_coarse_measured else None,
         "coarse_estimated_mb": round(est_cloud_coarse_bytes / mib, 3),
         "fine_measured_mb": round(cloud_fine_bytes / mib, 3),
         "pending_fine_estimated_mb": 0.0,
@@ -1139,7 +1179,7 @@ def benchmark_local_hybrid_against_db(
         video_durations_sec=video_durations,
         uploaded_bytes_total=cloud_total_bytes,
         upload_source=cloud_source,
-        measured_upload_bytes=(scoped_coarse_measured + cloud_fine_bytes) if coarse_measured_all else cloud_fine_bytes,
+        measured_upload_bytes=(scoped_coarse_measured + cloud_fine_bytes) if any_coarse_measured else cloud_fine_bytes,
         estimated_upload_bytes=est_cloud_bytes,
         upload_breakdown=cloud_e2e_breakdown,
     )

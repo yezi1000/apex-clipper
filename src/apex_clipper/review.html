@@ -580,6 +580,7 @@
       editing = null,
       editingAnnId = null,
       annDraft = null,
+      annDraftSeq = 0,
       offset = 0,
       last = null,
       seekTo = 0,
@@ -1320,6 +1321,40 @@
       };
     }
 
+    function makeAnnDraft(videoId, assetKey = "", isMissed = false) {
+      return {
+        token: ++annDraftSeq,
+        videoId,
+        assetKey: assetKey || "",
+        isMissed: Boolean(isMissed),
+      };
+    }
+
+    function reconcileAnnotationSaveResponse(state, submitted, savedAnn) {
+      const sameVideo = savedAnn && Number(savedAnn.video_id) === Number(state.activeVideo);
+      if (sameVideo) {
+        const idx = state.annotations.findIndex((a) => a.id === savedAnn.id);
+        if (idx >= 0) state.annotations[idx] = savedAnn;
+        else state.annotations.push(savedAnn);
+        state.annotations.sort((a, b) => a.peak_sec - b.peak_sec || a.id - b.id);
+      }
+      const sameDraft = Boolean(
+        state.annDraft &&
+          submitted.draftToken != null &&
+          state.annDraft.token === submitted.draftToken,
+      );
+      if (sameDraft && savedAnn) {
+        state.editingAnnId = savedAnn.id;
+        state.annDraft = {
+          token: submitted.draftToken,
+          videoId: savedAnn.video_id,
+          assetKey: savedAnn.asset_key || "",
+          isMissed: Boolean(savedAnn.is_missed),
+        };
+      }
+      return { sameDraft, sameVideo };
+    }
+
     function closeAnnotatePanel() {
       el("annotatePanel").hidden = true;
       editingAnnId = null;
@@ -1366,11 +1401,11 @@
 
       if (existingAnn) {
         editingAnnId = existingAnn.id;
-        annDraft = {
-          videoId: existingAnn.video_id || activeVideo,
-          assetKey: existingAnn.asset_key || "",
-          isMissed: Boolean(existingAnn.is_missed),
-        };
+        annDraft = makeAnnDraft(
+          existingAnn.video_id || activeVideo,
+          existingAnn.asset_key || "",
+          Boolean(existingAnn.is_missed),
+        );
         el("annTitle").textContent =
           "编辑标注 #" + existingAnn.id + "（第 " + existingAnn.revision + " 版）";
         el("annContext").textContent =
@@ -1395,11 +1430,7 @@
       } else {
         editingAnnId = null;
         const onCandidate = Boolean(m && m.video_id === activeVideo);
-        annDraft = {
-          videoId: activeVideo,
-          assetKey: onCandidate ? m.key : "",
-          isMissed: !onCandidate,
-        };
+        annDraft = makeAnnDraft(activeVideo, onCandidate ? m.key : "", !onCandidate);
         el("annTitle").textContent = onCandidate
           ? "标注此处 · 纠错当前候选"
           : "标注此处 · 补标漏检";
@@ -1502,7 +1533,7 @@
               );
             }),
             btn("在此处标漏检·玩家击倒", () => {
-              annDraft = { videoId: annDraft?.videoId ?? activeVideo, assetKey: "", isMissed: true };
+              annDraft = makeAnnDraft(annDraft?.videoId ?? activeVideo, "", true);
               el("annCaseType").value = "missed_player_kill";
               el("annAttr").value = "player";
               el("annEvent").value = "knock";
@@ -1539,10 +1570,10 @@
     }
 
     async function saveAnnotation(forceMissed = null) {
-      const boundDraft = annDraft || {
-        videoId: activeVideo,
-        assetKey: "",
-        isMissed: true,
+      const boundDraft = annDraft || makeAnnDraft(activeVideo, "", true);
+      const submitted = {
+        draftToken: boundDraft.token,
+        editingAnnId,
       };
       const payload = buildAnnotationPayload(
         boundDraft,
@@ -1559,24 +1590,25 @@
         (player.currentTime || 0) + offset,
         forceMissed,
       );
-      let res;
-      if (editingAnnId != null) {
-        res = await apiPost("annotate-revise", { id: editingAnnId, ...payload });
-        const idx = annotations.findIndex((a) => a.id === editingAnnId);
-        if (idx >= 0) annotations[idx] = res.annotation;
-        msg("已修订标注 #" + editingAnnId);
-      } else {
-        res = await apiPost("annotate", payload);
-        annotations.push(res.annotation);
-        annotations.sort((a, b) => a.peak_sec - b.peak_sec || a.id - b.id);
-        editingAnnId = res.annotation.id;
-        annDraft = {
-          videoId: res.annotation.video_id,
-          assetKey: res.annotation.asset_key || "",
-          isMissed: Boolean(res.annotation.is_missed),
-        };
+      const isRevise = submitted.editingAnnId != null;
+      const res = isRevise
+        ? await apiPost("annotate-revise", { id: submitted.editingAnnId, ...payload })
+        : await apiPost("annotate", payload);
+
+      const state = { activeVideo, annotations, editingAnnId, annDraft };
+      const { sameDraft } = reconcileAnnotationSaveResponse(state, submitted, res.annotation);
+      editingAnnId = state.editingAnnId;
+      annDraft = state.annDraft;
+
+      if (sameDraft) {
         el("annUndo").hidden = false;
-        msg("已保存标注 #" + res.annotation.id + "，可继续播放或点击时间轴标记回看");
+        msg(
+          isRevise
+            ? "已修订标注 #" + res.annotation.id
+            : "已保存标注 #" + res.annotation.id + "，可继续播放或点击时间轴标记回看",
+        );
+      } else {
+        msg("标注 #" + res.annotation.id + " 已在后台保存");
       }
       renderVodTimeline();
       renderAnnotations();
@@ -1881,11 +1913,17 @@
     click("annSave", () => saveAnnotation());
     click("annUndo", async () => {
       if (editingAnnId == null) return;
-      await apiPost("annotate-undo", { id: editingAnnId });
-      annotations = annotations.filter((a) => a.id !== editingAnnId);
-      const undoneId = editingAnnId;
-      closeAnnotatePanel();
-      msg("已撤销标注 #" + undoneId + "（修订历史已保留）");
+      const targetId = editingAnnId;
+      const draftToken = annDraft?.token ?? null;
+      await apiPost("annotate-undo", { id: targetId });
+      annotations = annotations.filter((a) => a.id !== targetId);
+      if (annDraft && draftToken != null && annDraft.token === draftToken) {
+        closeAnnotatePanel();
+      } else {
+        renderVodTimeline();
+        renderAnnotations();
+      }
+      msg("已撤销标注 #" + targetId + "（修订历史已保留）");
     });
 
     document.onkeydown = (e) => {
