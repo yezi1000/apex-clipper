@@ -441,7 +441,16 @@ def test_r2_p2_upload_traffic_scoped_to_evaluated_scan_batch_not_summed_across_r
     cases_path = tmp_path / "rescan_cases.json"
     export_bad_cases(db, cases_path)
 
-    # 1) Legacy untagged uploads (12 MiB + 9 MiB, scan_run_id='') -> must NOT be treated as measured!
+    # 1) Completed cloud batch without tagged uploads + legacy untagged uploads (12 MiB + 9 MiB, scan_run_id='')
+    #    -> legacy untagged uploads must NOT be treated as measured!
+    record_coarse_batch(
+        db,
+        run_id="cloud_untagged_run",
+        video_id=vid,
+        file_hash=vh,
+        strategy="cloud",
+        intervals=[],
+    )
     db.record_upload(
         video_id=vid,
         video_name=vod.name,
@@ -466,7 +475,9 @@ def test_r2_p2_upload_traffic_scoped_to_evaluated_scan_batch_not_summed_across_r
     assert any("scan_run_id" in w for w in rep_legacy["baseline_warnings"])
 
     # 2) Two tagged cloud batches on the SAME video with different proxy filenames:
-    #    old batch = 12 MiB, newer batch = 9 MiB -> evaluated latest batch MUST report 9.0 MiB (NOT 21 MiB!)
+    #    old batch = 1 MiB coarse + 12 MiB fine = 13 MiB
+    #    new batch = 1 MiB coarse + 8 MiB fine = 9 MiB
+    #    -> evaluated latest batch MUST report 9.0 MiB (NOT 22 MiB!)
     record_coarse_batch(
         db,
         run_id="run_old",
@@ -474,6 +485,16 @@ def test_r2_p2_upload_traffic_scoped_to_evaluated_scan_batch_not_summed_across_r
         file_hash=vh,
         strategy="cloud",
         intervals=[MergedInterval(start_sec=0.0, end_sec=6.0, briefs=["old"])],
+    )
+    db.record_upload(
+        video_id=vid,
+        video_name=vod.name,
+        file_hash=vh,
+        stage="stage1_coarse",
+        proxy_key="chunk_old.mp4",
+        proxy_path="chunk_old.mp4",
+        bytes_uploaded=1 * 1024 * 1024,
+        scan_run_id="run_old",
     )
     db.record_upload(
         video_id=vid,
@@ -497,16 +518,29 @@ def test_r2_p2_upload_traffic_scoped_to_evaluated_scan_batch_not_summed_across_r
         video_id=vid,
         video_name=vod.name,
         file_hash=vh,
+        stage="stage1_coarse",
+        proxy_key="chunk_new.mp4",
+        proxy_path="chunk_new.mp4",
+        bytes_uploaded=1 * 1024 * 1024,
+        scan_run_id="run_new",
+    )
+    db.record_upload(
+        video_id=vid,
+        video_name=vod.name,
+        file_hash=vh,
         stage="stage2_fine",
         proxy_key="cand_000_2_8.mp4",
         proxy_path="cand_000_2_8.mp4",
-        bytes_uploaded=9 * 1024 * 1024,
+        bytes_uploaded=8 * 1024 * 1024,
         scan_run_id="run_new",
     )
 
     rep_batch = benchmark_local_hybrid_against_db(db, cases_path, run_fine=False)
     assert rep_batch["cloud"]["upload_source"] == "measured"
     assert rep_batch["cloud"]["measured_upload_mb"] == pytest.approx(9.0, abs=0.01)
+    assert rep_batch["cloud"]["upload_breakdown"]["coarse_measured_mb"] == pytest.approx(1.0, abs=0.01)
+    assert rep_batch["cloud"]["upload_breakdown"]["fine_measured_mb"] == pytest.approx(8.0, abs=0.01)
+    assert rep_batch["cloud"]["upload_breakdown"]["pending_fine_estimated_mb"] == 0.0
 
 
 def test_r2_p2_eval_coarse_passes_custom_proxy_params_and_records_them(tmp_path: Path) -> None:

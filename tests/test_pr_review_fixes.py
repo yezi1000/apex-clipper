@@ -378,7 +378,15 @@ def test_p2_hybrid_eval_measures_new_recall_and_scopes_upload_traffic(tmp_path: 
         height=meta.height,
         fps=meta.fps,
     )
-    # Cloud baseline missed the kill completely (0 review_windows for bench_vod!)
+    # Cloud baseline genuinely ran and found 0 windows on bench_vod (missed the kill completely)
+    record_coarse_batch(
+        db,
+        run_id="cloud_eval_empty_0",
+        video_id=vid,
+        file_hash=bench_hash,
+        strategy="cloud",
+        intervals=[],
+    )
     # Meanwhile insert an UNRELATED video with 500 MB in scan_uploads to verify strict scoping!
     other_vid = db.upsert_video(
         file_path=tmp_path / "unrelated_match.mp4",

@@ -294,6 +294,11 @@ def export_bad_cases(
                 )
                 case["clip_path"] = str(rendered)
                 case["clip_hash"] = compute_fast_file_hash(rendered)
+                case["clip_range"] = {
+                    "start_sec": round(float(ws), 3),
+                    "end_sec": round(float(we), 3),
+                    "duration_sec": round(max(0.0, float(we) - float(ws)), 3),
+                }
             else:
                 case["source_missing"] = True
                 case["clip_missing_reason"] = err
@@ -601,6 +606,23 @@ def replay_bad_cases_rules(
     }
 
 
+def _resolve_clip_window(case: dict[str, Any], clip_path: Path) -> tuple[float, float]:
+    """Return actual (start_sec, end_sec) for an exported offline clip, clamping to real clip duration."""
+    cr = case.get("clip_range")
+    if isinstance(cr, dict) and cr.get("start_sec") is not None and cr.get("end_sec") is not None:
+        cs, ce = float(cr["start_sec"]), float(cr["end_sec"])
+        if ce > cs:
+            return round(cs, 3), round(ce, 3)
+    ws, we = _case_replay_window(case)
+    try:
+        clip_dur = probe_video(clip_path).duration_sec
+        if clip_dur > 0:
+            we = min(we, round(ws + clip_dur, 3))
+    except Exception:
+        pass
+    return round(ws, 3), round(max(ws + 0.1, we), 3)
+
+
 def _resolve_verified_replay_proxy(
     case: dict[str, Any],
     config: AppConfig,
@@ -610,28 +632,37 @@ def _resolve_verified_replay_proxy(
 ) -> tuple[Optional[Path], str, float, float, Optional[str]]:
     """
     Shared replay media resolver for BOTH online API replay and zero-API bridge manifest:
-    1) If exported offline clip_path exists, verify clip_hash and reuse it directly (even if full VOD was deleted).
-    2) Otherwise verify full source_video against video_hash and cut/reuse fine proxy.
+    1) If exported offline clip_path exists WITH a non-empty clip_hash, verify clip_hash and reuse it directly
+       (using persisted clip_range or actual probed clip duration, even if full VOD was deleted).
+    2) If offline clip_path exists WITHOUT clip_hash (legacy bundle), do NOT trust it blindly; prefer re-cutting
+       from the verified source_video matching video_hash, or fail as unverifiable if source is unavailable.
+    3) Otherwise verify full source_video against video_hash and cut/reuse fine proxy.
     Returns (proxy_path, cache_identity_key, window_start, window_end, error_reason).
     """
     clip_raw = str(case.get("clip_path") or "").strip()
     clip_path = Path(clip_raw) if clip_raw else None
+    unverified_clip_note: Optional[str] = None
+
     if clip_path is not None and clip_path.is_file():
         expected_clip_hash = str(case.get("clip_hash") or "").strip()
-        actual_clip_hash = compute_fast_file_hash(clip_path)
-        if expected_clip_hash and actual_clip_hash != expected_clip_hash:
-            return (
-                None,
-                "",
-                0.0,
-                0.0,
-                f"离线切片指纹不匹配（期望 {expected_clip_hash}，实际 {actual_clip_hash}）",
-            )
-        ws, we = _case_replay_window(case)
-        return clip_path.resolve(), f"clip:{actual_clip_hash}", ws, we, None
+        if expected_clip_hash:
+            actual_clip_hash = compute_fast_file_hash(clip_path)
+            if actual_clip_hash != expected_clip_hash:
+                return (
+                    None,
+                    "",
+                    0.0,
+                    0.0,
+                    f"离线切片指纹不匹配（期望 {expected_clip_hash}，实际 {actual_clip_hash}）",
+                )
+            ws, we = _resolve_clip_window(case, clip_path)
+            return clip_path.resolve(), f"clip:{actual_clip_hash}", ws, we, None
+        unverified_clip_note = f"旧样本包缺少 clip_hash，无法验证离线切片（{clip_path.name}）"
 
     verified_src, verified_hash, err = _resolve_verified_source_video(case, db=db)
     if verified_src is None:
+        if unverified_clip_note:
+            return None, "", 0.0, 0.0, f"{unverified_clip_note}，且{err or '找不到匹配原片'}，样本无法验证"
         return None, "", 0.0, 0.0, err or "找不到匹配原片"
 
     meta = probe_video(verified_src)

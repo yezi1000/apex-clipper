@@ -792,6 +792,12 @@ def cmd_eval_coarse(
     )
 
     c, h = comp["cloud"], comp["hybrid"]
+    cb = c.get("upload_breakdown") or {}
+    hb = h.get("upload_breakdown") or {}
+
+    def _fmt_mb(val: Optional[float]) -> str:
+        return f"{val:.2f} MB" if val is not None else "-"
+
     if comp["evaluation_mode"] == "window_coverage_offline":
         t = Table(title="粗扫策略离线窗口覆盖率对照（未运行独立精析）")
         t.add_column("指标", style="cyan")
@@ -800,8 +806,11 @@ def cmd_eval_coarse(
         t.add_row("玩家事件窗口覆盖率", f"{c['window_coverage_rate'] * 100:.1f}%", f"{h['window_coverage_rate'] * 100:.1f}%")
         t.add_row("候选窗口总数", str(c["candidate_windows"]), str(h["candidate_windows"]))
         t.add_row("每局候选总时长", f"{c['window_minutes_per_match']:.2f} min", f"{h['window_minutes_per_match']:.2f} min")
+        t.add_row("粗扫实测上传", _fmt_mb(cb.get("coarse_measured_mb")), _fmt_mb(hb.get("coarse_measured_mb")))
+        t.add_row("精析实测上传", _fmt_mb(cb.get("fine_measured_mb")), _fmt_mb(hb.get("fine_measured_mb")))
+        t.add_row("待精析估算上传", _fmt_mb(cb.get("pending_fine_estimated_mb")), _fmt_mb(hb.get("pending_fine_estimated_mb")))
         t.add_row(
-            "每小时录像上传量",
+            "折合每小时总上传",
             f"{c['upload_mb_per_hour']:.1f} MB/h ({c['upload_source']})",
             f"{h['upload_mb_per_hour']:.1f} MB/h ({h['upload_source']})",
         )
@@ -813,8 +822,10 @@ def cmd_eval_coarse(
         t.add_column("混合粗扫 (hybrid)", justify="right", style="magenta")
         t.add_row("普通单杀找回率", f"{c['single_kill_recall'] * 100:.1f}%", f"{h['single_kill_recall'] * 100:.1f}%")
         t.add_row("队友击倒误归率", f"{c['teammate_misattribution_rate'] * 100:.1f}%", f"{h['teammate_misattribution_rate'] * 100:.1f}%")
+        t.add_row("粗扫实测上传", _fmt_mb(cb.get("coarse_measured_mb")), _fmt_mb(hb.get("coarse_measured_mb")))
+        t.add_row("精析实测上传", _fmt_mb(cb.get("fine_measured_mb")), _fmt_mb(hb.get("fine_measured_mb")))
         t.add_row(
-            "每小时录像上传量",
+            "每小时录像总上传",
             f"{c['upload_mb_per_hour']:.1f} MB/h ({c['upload_source']})",
             f"{h['upload_mb_per_hour']:.1f} MB/h ({h['upload_source']})",
         )

@@ -579,6 +579,7 @@
       projectId = null,
       editing = null,
       editingAnnId = null,
+      annDraft = null,
       offset = 0,
       last = null,
       seekTo = 0,
@@ -753,6 +754,7 @@
         }
       } else if (selected && !visible.some((a) => a.key === selected)) {
         selected = null;
+        if (annDraft && annDraft.assetKey) closeAnnotatePanel();
         renderButtons();
       }
     }
@@ -780,6 +782,7 @@
     async function openFullVideoBrowse(videoId) {
       const v = videoById(videoId);
       if (!v) return;
+      if (annDraft) closeAnnotatePanel();
       selected = null;
       editing = null;
       el("loopBounds").checked = false;
@@ -1017,6 +1020,9 @@
 
     async function select(m, autoplay = true) {
       if (!m) return;
+      if (annDraft && (annDraft.videoId !== m.video_id || annDraft.assetKey !== m.key)) {
+        closeAnnotatePanel();
+      }
       const prevVideo = activeVideo;
       editing = null;
       selected = m.key;
@@ -1109,6 +1115,7 @@
               "s · " +
               w.hint,
             () => {
+              if (annDraft) closeAnnotatePanel();
               selected = null;
               editing = null;
               el("loopBounds").checked = true;
@@ -1138,6 +1145,7 @@
           const t = btn(
             i + 1 + ". " + (it.record.hook_caption || it.record.category),
             () => {
+              if (annDraft) closeAnnotatePanel();
               editing = { index: i, revision: p.revision };
               selected = null;
               el("loopBounds").checked = true;
@@ -1312,6 +1320,39 @@
       };
     }
 
+    function closeAnnotatePanel() {
+      el("annotatePanel").hidden = true;
+      editingAnnId = null;
+      annDraft = null;
+      renderVodTimeline();
+      renderAnnotations();
+    }
+
+    function buildAnnotationPayload(draft, form, currentTimeSec, forceMissed = null) {
+      const videoId = draft?.videoId ?? null;
+      if (!videoId) throw Error("请先选择录像");
+      const caseType = String(form.caseType || "");
+      const draftAssetKey = draft?.assetKey || "";
+      const isMissed =
+        forceMissed !== null
+          ? Boolean(forceMissed)
+          : caseType.startsWith("missed_") || !draftAssetKey;
+      return {
+        video_id: videoId,
+        asset_key: isMissed ? "" : draftAssetKey,
+        source_time: Number(currentTimeSec || 0),
+        start: Number(form.start),
+        peak: Number(form.peak),
+        end: Number(form.end),
+        case_type: caseType,
+        is_missed: isMissed,
+        expected_attribution: String(form.attr || ""),
+        expected_event_type: String(form.eventType || ""),
+        expected_weapon: String(form.weapon || "").trim(),
+        note: String(form.note || "").trim(),
+      };
+    }
+
     function openAnnotatePanel(existingAnn = null) {
       if (!activeVideo) throw Error("请先选择录像");
       player.pause();
@@ -1325,6 +1366,11 @@
 
       if (existingAnn) {
         editingAnnId = existingAnn.id;
+        annDraft = {
+          videoId: existingAnn.video_id || activeVideo,
+          assetKey: existingAnn.asset_key || "",
+          isMissed: Boolean(existingAnn.is_missed),
+        };
         el("annTitle").textContent =
           "编辑标注 #" + existingAnn.id + "（第 " + existingAnn.revision + " 版）";
         el("annContext").textContent =
@@ -1349,6 +1395,11 @@
       } else {
         editingAnnId = null;
         const onCandidate = Boolean(m && m.video_id === activeVideo);
+        annDraft = {
+          videoId: activeVideo,
+          assetKey: onCandidate ? m.key : "",
+          isMissed: !onCandidate,
+        };
         el("annTitle").textContent = onCandidate
           ? "标注此处 · 纠错当前候选"
           : "标注此处 · 补标漏检";
@@ -1451,6 +1502,7 @@
               );
             }),
             btn("在此处标漏检·玩家击倒", () => {
+              annDraft = { videoId: annDraft?.videoId ?? activeVideo, assetKey: "", isMissed: true };
               el("annCaseType").value = "missed_player_kill";
               el("annAttr").value = "player";
               el("annEvent").value = "knock";
@@ -1487,27 +1539,26 @@
     }
 
     async function saveAnnotation(forceMissed = null) {
-      if (!activeVideo) throw Error("请先选择录像");
-      const caseType = el("annCaseType").value;
-      const m = current();
-      const isMissed =
-        forceMissed !== null
-          ? forceMissed
-          : caseType.startsWith("missed_") || !m || m.video_id !== activeVideo;
-      const payload = {
-        video_id: activeVideo,
-        asset_key: isMissed ? "" : m?.key || "",
-        source_time: (player.currentTime || 0) + offset,
-        start: Number(el("annStart").value),
-        peak: Number(el("annPeak").value),
-        end: Number(el("annEnd").value),
-        case_type: caseType,
-        is_missed: isMissed,
-        expected_attribution: el("annAttr").value,
-        expected_event_type: el("annEvent").value,
-        expected_weapon: el("annWeapon").value.trim(),
-        note: el("annNote").value.trim(),
+      const boundDraft = annDraft || {
+        videoId: activeVideo,
+        assetKey: "",
+        isMissed: true,
       };
+      const payload = buildAnnotationPayload(
+        boundDraft,
+        {
+          caseType: el("annCaseType").value,
+          attr: el("annAttr").value,
+          eventType: el("annEvent").value,
+          weapon: el("annWeapon").value,
+          start: el("annStart").value,
+          peak: el("annPeak").value,
+          end: el("annEnd").value,
+          note: el("annNote").value,
+        },
+        (player.currentTime || 0) + offset,
+        forceMissed,
+      );
       let res;
       if (editingAnnId != null) {
         res = await apiPost("annotate-revise", { id: editingAnnId, ...payload });
@@ -1519,6 +1570,11 @@
         annotations.push(res.annotation);
         annotations.sort((a, b) => a.peak_sec - b.peak_sec || a.id - b.id);
         editingAnnId = res.annotation.id;
+        annDraft = {
+          videoId: res.annotation.video_id,
+          assetKey: res.annotation.asset_key || "",
+          isMissed: Boolean(res.annotation.is_missed),
+        };
         el("annUndo").hidden = false;
         msg("已保存标注 #" + res.annotation.id + "，可继续播放或点击时间轴标记回看");
       }
@@ -1610,8 +1666,7 @@
       safe(async () => {
         selected = null;
         editing = null;
-        editingAnnId = null;
-        el("annotatePanel").hidden = true;
+        closeAnnotatePanel();
         await loadAssets(1, { autoSelect: true });
       });
     el("project").onchange = () => {
@@ -1813,12 +1868,7 @@
       });
 
     click("annotateBtn", () => openAnnotatePanel(null));
-    click("annClose", () => {
-      el("annotatePanel").hidden = true;
-      editingAnnId = null;
-      renderVodTimeline();
-      renderAnnotations();
-    });
+    click("annClose", () => closeAnnotatePanel());
     click("annUseStart", () => {
       el("annStart").value = sec((player.currentTime || 0) + offset);
     });
@@ -1834,10 +1884,7 @@
       await apiPost("annotate-undo", { id: editingAnnId });
       annotations = annotations.filter((a) => a.id !== editingAnnId);
       const undoneId = editingAnnId;
-      editingAnnId = null;
-      el("annotatePanel").hidden = true;
-      renderVodTimeline();
-      renderAnnotations();
+      closeAnnotatePanel();
       msg("已撤销标注 #" + undoneId + "（修订历史已保留）");
     });
 
