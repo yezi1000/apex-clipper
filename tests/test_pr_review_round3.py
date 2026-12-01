@@ -49,11 +49,12 @@ def test_r3_p1_annotation_draft_bound_to_opened_asset_and_closes_on_candidate_sw
 
     # 3) Execute real buildAnnotationPayload in Node.js to confirm draft A stays bound to asset A
     node_bin = shutil.which("node")
-    if node_bin:
-        build_fn = _extract_js_function(html, "buildAnnotationPayload")
-        js = (
-            build_fn
-            + """
+    if not node_bin:
+        pytest.skip("Node.js not available")
+    build_fn = _extract_js_function(html, "buildAnnotationPayload")
+    js = (
+        build_fn
+        + """
 const draftA = { videoId: 7, assetKey: "kill:7:10.000", isMissed: false };
 const formA = {
   caseType: "confirm_correct",
@@ -69,14 +70,14 @@ const formA = {
 const payload = buildAnnotationPayload(draftA, formA, 25.0, false);
 console.log(JSON.stringify(payload));
 """
-        )
-        out = subprocess.check_output([node_bin, "-e", js], text=True, encoding="utf-8").strip()
-        payload = json.loads(out)
-        assert payload["video_id"] == 7
-        assert payload["asset_key"] == "kill:7:10.000"
-        assert payload["peak"] == pytest.approx(10.0)
-        assert payload["expected_event_type"] == "elimination"
-        assert payload["expected_weapon"] == "CAR"
+    )
+    out = subprocess.check_output([node_bin, "-e", js], text=True, encoding="utf-8").strip()
+    payload = json.loads(out)
+    assert payload["video_id"] == 7
+    assert payload["asset_key"] == "kill:7:10.000"
+    assert payload["peak"] == pytest.approx(10.0)
+    assert payload["expected_event_type"] == "elimination"
+    assert payload["expected_weapon"] == "CAR"
 
 
 def test_r3_p1_unscanned_video_and_legacy_untagged_windows_excluded_from_default_recommendation(

@@ -119,17 +119,21 @@ class GeminiVideoAnalyzer:
         uploaded = self.client.files.upload(file=str(video_path))
         deadline = time.monotonic() + timeout_sec
 
-        while True:
-            state = getattr(uploaded, "state", None)
-            state_name = getattr(state, "name", state)
-            if state_name is None or str(state_name).upper() == "ACTIVE":
-                return uploaded
-            if str(state_name).upper() in {"FAILED", "ERROR"}:
-                raise RemoteFileInvalidError(f"Gemini 文件处理失败: {video_path.name} (state={state_name})")
-            if time.monotonic() > deadline:
-                raise TimeoutError(f"等待 Gemini 视频处理超时 ({timeout_sec}s): {video_path.name}")
-            time.sleep(poll_interval)
-            uploaded = self.client.files.get(name=uploaded.name)
+        try:
+            while True:
+                state = getattr(uploaded, "state", None)
+                state_name = getattr(state, "name", state)
+                if state_name is None or str(state_name).upper() == "ACTIVE":
+                    return uploaded
+                if str(state_name).upper() in {"FAILED", "ERROR"}:
+                    raise RemoteFileInvalidError(f"Gemini 文件处理失败: {video_path.name} (state={state_name})")
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"等待 Gemini 视频处理超时 ({timeout_sec}s): {video_path.name}")
+                time.sleep(poll_interval)
+                uploaded = self.client.files.get(name=uploaded.name)
+        except Exception:
+            self._safe_delete_file(uploaded)
+            raise
 
     def _safe_delete_file(self, uploaded: UploadedProxy | Any) -> None:
         if not self.config.gemini.delete_uploaded_files:
@@ -231,9 +235,14 @@ class GeminiVideoAnalyzer:
         if use_background and status != "completed":
             err = getattr(interaction, "error", None)
             err_msg = f"Gemini 后台分析未完成 (status={status}, error={err})"
-            if is_remote_file_invalid_error(RuntimeError(err_msg)):
-                raise RemoteFileInvalidError(err_msg)
-            raise RuntimeError(err_msg)
+            bg_exc: Exception = (
+                RemoteFileInvalidError(err_msg)
+                if is_remote_file_invalid_error(RuntimeError(err_msg))
+                else RuntimeError(err_msg)
+            )
+            bg_exc.usage = usage  # type: ignore[attr-defined]
+            bg_exc.interaction = interaction  # type: ignore[attr-defined]
+            raise bg_exc
 
         return interaction, usage
 
@@ -317,12 +326,14 @@ class GeminiVideoAnalyzer:
                     parsed = self.parse_response(interaction, response_model)
                     return parsed, usage
                 except Exception as exc:
+                    err_usage = usage if usage is not None else getattr(exc, "usage", None)
+                    err_interaction = interaction if interaction is not None else getattr(exc, "interaction", None)
                     if (
-                        usage is not None
+                        err_usage is not None
                         and on_invalid_usage is not None
-                        and getattr(interaction, "usage", None) is not None
+                        and getattr(err_interaction, "usage", None) is not None
                     ):
-                        on_invalid_usage(usage)
+                        on_invalid_usage(err_usage)
                     if uploaded is not None and is_remote_file_invalid_error(exc):
                         uploaded = None
                     last_err = exc

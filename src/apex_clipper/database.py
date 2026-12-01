@@ -96,6 +96,7 @@ class HighlightDatabase:
     def __init__(self, db_path: str | Path):
         self.db_path = Path(db_path).resolve()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.migration_failures: list[dict[str, Any]] = []
         self._init_schema()
 
     @contextmanager
@@ -152,7 +153,7 @@ class HighlightDatabase:
             ann_cols = {r["name"] for r in conn.execute("PRAGMA table_info(review_annotations)")}
             if "window_hint" not in ann_cols:
                 conn.execute("ALTER TABLE review_annotations ADD COLUMN window_hint TEXT NOT NULL DEFAULT ''")
-            migrate_review_assets_if_needed(conn)
+            migrate_review_assets_if_needed(conn, failures_out=self.migration_failures)
 
     def get_scanned_video(self, file_hash: str) -> Optional[dict[str, Any]]:
         with self._connect() as conn:

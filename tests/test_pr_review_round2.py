@@ -180,28 +180,22 @@ def test_r2_p1_single_kill_scene_confirmation_uses_kill_time_not_scene_peak(tmp_
         },
     }
     node_bin = shutil.which("node")
-    if node_bin:
-        fn_src = _extract_js_function(html, "inferCandidateModelSpec")
-        js_script = (
-            fn_src
-            + "\nconst res = inferCandidateModelSpec("
-            + json.dumps(scene_asset, ensure_ascii=False)
-            + ");\nconsole.log(JSON.stringify(res));\n"
-        )
-        out = subprocess.check_output([node_bin, "-e", js_script], text=True, encoding="utf-8").strip()
-        spec = json.loads(out)
-        assert spec["multi"] is False
-        assert spec["attr"] == "player"
-        assert spec["eventType"] == "elimination"
-        assert spec["peakSec"] == pytest.approx(15.0)
-        assert spec["weapon"] == "克雷贝尔"
-    else:
-        spec = {
-            "attr": "player",
-            "eventType": "elimination",
-            "peakSec": 15.0,
-            "weapon": "克雷贝尔",
-        }
+    if not node_bin:
+        pytest.skip("Node.js not available")
+    fn_src = _extract_js_function(html, "inferCandidateModelSpec")
+    js_script = (
+        fn_src
+        + "\nconst res = inferCandidateModelSpec("
+        + json.dumps(scene_asset, ensure_ascii=False)
+        + ");\nconsole.log(JSON.stringify(res));\n"
+    )
+    out = subprocess.check_output([node_bin, "-e", js_script], text=True, encoding="utf-8").strip()
+    spec = json.loads(out)
+    assert spec["multi"] is False
+    assert spec["attr"] == "player"
+    assert spec["eventType"] == "elimination"
+    assert spec["peakSec"] == pytest.approx(15.0)
+    assert spec["weapon"] == "克雷贝尔"
 
     # Verify saving that spec in ReviewLibrary and replaying an exact 15s elimination passes within 2s tolerance
     db = HighlightDatabase(tmp_path / "scene_confirm.db")

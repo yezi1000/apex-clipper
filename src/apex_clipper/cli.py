@@ -764,7 +764,8 @@ def cmd_replay_cases(
             f"回放模式: [cyan]{report['mode']}[/cyan]\n"
             f"修复 (fixed): [bold green]{s['fixed']}[/bold green] | "
             f"回退 (regressed): [bold red]{s['regressed']}[/bold red] | "
-            f"保持通过: {s['still_passing']} | 仍未通过: [yellow]{s['still_failing']}[/yellow] | 跳过: {s['skipped']}",
+            f"保持通过: {s['still_passing']} | 仍未通过: [yellow]{s['still_failing']}[/yellow] | "
+            f"人工待判: [magenta]{s.get('manual_review', 0)}[/magenta] | 跳过: {s['skipped']}",
             title="Bad Case 定向回放报告",
         )
     )

@@ -6,6 +6,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+import warnings
 
 from .attribution import AttributionEvaluation, evaluate_fine_result
 from .schemas import FineScanResult, HighlightRecord, KillEvent, parse_timestamp
@@ -937,8 +938,16 @@ def sync_video_assets_conn(conn, video_id: int, *, threshold: float = 5.5) -> in
     return len(assets)
 
 
-def migrate_review_assets_if_needed(conn, *, threshold: float = 5.5) -> bool:
-    """One-time lossless migration populating/backfilling review_assets (v2 backfills kill event_type)."""
+def migrate_review_assets_if_needed(
+    conn,
+    *,
+    threshold: float = 5.5,
+    failures_out: Optional[list[dict]] = None,
+) -> bool:
+    """One-time lossless migration populating/backfilling review_assets (v2 backfills kill event_type).
+
+    Isolates per-video failures with SQLite SAVEPOINTs so one corrupted video never blocks opening the DB.
+    """
     v2_row = conn.execute(
         "SELECT value FROM schema_meta WHERE key = 'review_assets_v2'"
     ).fetchone()
@@ -950,7 +959,24 @@ def migrate_review_assets_if_needed(conn, *, threshold: float = 5.5) -> bool:
     ).fetchone()
     already_v1 = v1_row is not None and v1_row["value"] == "1"
 
-    if already_v1:
+    if v2_row is not None and v2_row["value"] == "partial":
+        prev_row = conn.execute(
+            "SELECT value FROM schema_meta WHERE key = 'review_assets_v2_failed_videos'"
+        ).fetchone()
+        prev_failed = json.loads(prev_row["value"]) if prev_row and prev_row["value"] else []
+        prev_ids = [int(item["video_id"]) for item in prev_failed if "video_id" in item]
+        if prev_ids:
+            placeholders = ",".join("?" for _ in prev_ids)
+            video_ids = [
+                int(r["id"])
+                for r in conn.execute(
+                    f"SELECT id FROM source_videos WHERE file_path IS NOT NULL AND id IN ({placeholders}) ORDER BY id",
+                    prev_ids,
+                ).fetchall()
+            ]
+        else:
+            video_ids = []
+    elif already_v1:
         # Backfill only videos backed by persisted windows or highlights so synthetic direct-seeded
         # review_assets without source windows are untouched.
         video_ids = [
@@ -976,14 +1002,45 @@ def migrate_review_assets_if_needed(conn, *, threshold: float = 5.5) -> bool:
             ).fetchall()
         ]
 
+    failed: list[dict] = []
     for vid in video_ids:
-        sync_video_assets_conn(conn, vid, threshold=threshold)
+        sp = f"migrate_review_assets_vid_{int(vid)}"
+        conn.execute(f"SAVEPOINT {sp}")
+        try:
+            sync_video_assets_conn(conn, vid, threshold=threshold)
+        except Exception as exc:
+            conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+            conn.execute(f"RELEASE SAVEPOINT {sp}")
+            failed.append({"video_id": int(vid), "error": f"{type(exc).__name__}: {exc}"})
+        else:
+            conn.execute(f"RELEASE SAVEPOINT {sp}")
+
     conn.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('review_assets_v1', '1')"
     )
-    conn.execute(
-        "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('review_assets_v2', '1')"
-    )
+    if failed:
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('review_assets_v2', 'partial')"
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('review_assets_v2_failed_videos', ?)",
+            (json.dumps(failed, ensure_ascii=False),),
+        )
+        if failures_out is not None:
+            failures_out.extend(failed)
+        warnings.warn(
+            f"review_assets 迁移跳过 {len(failed)} 个异常录像 "
+            f"(video_ids={[f['video_id'] for f in failed]})，其余录像已正常迁移",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    else:
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('review_assets_v2', '1')"
+        )
+        conn.execute(
+            "DELETE FROM schema_meta WHERE key = 'review_assets_v2_failed_videos'"
+        )
     return True
 
 

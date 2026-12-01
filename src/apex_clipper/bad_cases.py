@@ -128,9 +128,22 @@ def _now_iso() -> str:
 
 
 def _case_replay_window(case: dict[str, Any], duration_sec: Optional[float] = None) -> tuple[float, float]:
+    if duration_sec is None:
+        raw_dur = case.get("video_duration_sec")
+        if raw_dur is not None:
+            try:
+                dur_val = float(raw_dur)
+                if dur_val > 0:
+                    duration_sec = dur_val
+            except (TypeError, ValueError):
+                pass
     wr = case.get("window_range")
     if wr and wr.get("start_sec") is not None and wr.get("end_sec") is not None:
-        return float(wr["start_sec"]), float(wr["end_sec"])
+        start, end = float(wr["start_sec"]), float(wr["end_sec"])
+        if duration_sec is not None:
+            end = min(float(duration_sec), end)
+            start = max(0.0, min(start, max(0.0, end - 0.5)))
+        return round(start, 3), round(end, 3)
     sr = case["source_range"]
     peak = float(sr["peak_sec"])
     start = max(0.0, min(float(sr["start_sec"]) - 5.0, peak - 12.0))
@@ -218,10 +231,27 @@ def export_bad_cases(
         clip_root = Path(clips_dir).expanduser().resolve() if clips_dir else (out_file.parent / f"{out_file.stem}_clips")
         clip_root.mkdir(parents=True, exist_ok=True)
 
+    dur_by_id: dict[int, float] = {}
+    dur_by_hash: dict[str, float] = {}
+    with db._connect() as conn:
+        for vrow in conn.execute("SELECT id, file_hash, duration_sec FROM source_videos"):
+            d = float(vrow["duration_sec"] or 0.0)
+            if d > 0:
+                dur_by_id[int(vrow["id"])] = d
+                if vrow["file_hash"]:
+                    dur_by_hash[str(vrow["file_hash"])] = d
+
     cases: list[dict[str, Any]] = []
     for ann in anns:
         history = lib.get_annotation_history(ann["id"])
         window_hint = str(ann.get("window_hint") or "")
+        v_dur = (
+            dur_by_id.get(int(ann["video_id"]))
+            if ann["video_id"] is not None
+            else None
+        )
+        if v_dur is None and ann.get("video_hash"):
+            v_dur = dur_by_hash.get(str(ann["video_hash"]))
         window_range = (
             {
                 "start_sec": float(ann["window_start_sec"]),
@@ -240,6 +270,7 @@ def export_bad_cases(
             "video_id": ann["video_id"],
             "video_hash": ann["video_hash"],
             "video_name": ann["video_name"],
+            "video_duration_sec": round(v_dur, 3) if v_dur is not None else None,
             "source_video": ann["source_video"],
             "asset_key": ann["asset_key"],
             "coarse_hint": window_hint,
@@ -321,16 +352,75 @@ def _events_from_raw(raw_dict: Optional[dict[str, Any]], window_start: float) ->
         return []
     raw = FineScanResult.model_validate(raw_dict)
     out: list[dict[str, Any]] = []
-    for ev in raw.events or []:
+    if raw.events is not None:
+        for ev in raw.events:
+            out.append(
+                {
+                    "event_time_sec": round(window_start + parse_timestamp(ev.time), 3),
+                    "event_type": ev.event_type,
+                    "weapon": ev.weapon,
+                    "attribution": ev.attribution,
+                }
+            )
+        return out
+    for h in raw.highlights or []:
+        for k in h.kills or []:
+            if k.event_type in {"knock", "elimination"}:
+                out.append(
+                    {
+                        "event_time_sec": round(window_start + parse_timestamp(k.time), 3),
+                        "event_type": k.event_type,
+                        "weapon": k.weapon,
+                        "attribution": "uncertain" if k.event_type == "elimination" else "player",
+                    }
+                )
+    return out
+
+
+def _highlights_from_raw(
+    raw_dict: Optional[dict[str, Any]],
+    window_start: float,
+    window_end: Optional[float] = None,
+) -> list[dict[str, Any]]:
+    if not raw_dict:
+        return []
+    raw = FineScanResult.model_validate(raw_dict)
+    out: list[dict[str, Any]] = []
+    for h in raw.highlights or []:
+        a = window_start + parse_timestamp(h.clip_start)
+        b = window_start + parse_timestamp(h.clip_end)
+        p = window_start + parse_timestamp(h.peak_moment)
+        if window_end is not None:
+            a = min(window_end, a)
+            b = min(window_end, b)
+            p = min(window_end, p)
+        s, e = sorted((round(a, 3), round(b, 3)))
         out.append(
             {
-                "event_time_sec": round(window_start + parse_timestamp(ev.time), 3),
-                "event_type": ev.event_type,
-                "weapon": ev.weapon,
-                "attribution": ev.attribution,
+                "start_sec": s,
+                "end_sec": e,
+                "peak_moment_sec": round(max(s, min(e, p)), 3),
+                "is_valid_highlight": bool(h.is_valid_highlight),
+                "score": float(h.score),
+                "category": str(h.category),
+                "knock_count": int(h.knock_count),
+                "weapons": list(h.weapons or []),
             }
         )
     return out
+
+
+def _highlights_from_rule_output(
+    rule_dict: Optional[dict[str, Any]],
+    window_start: float,
+    window_end: Optional[float] = None,
+) -> Optional[list[dict[str, Any]]]:
+    if not rule_dict:
+        return None
+    resolved = rule_dict.get("resolved_result")
+    if isinstance(resolved, dict):
+        return _highlights_from_raw(resolved, window_start, window_end)
+    return None
 
 
 def _events_from_rule_output(
@@ -370,8 +460,10 @@ def check_events_against_expected(
     peak_sec: float,
     *,
     time_tolerance_sec: float = 2.0,
+    highlights: Optional[list[dict[str, Any]]] = None,
+    source_range: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
-    """Compare observed events against human expectation near peak_sec."""
+    """Compare observed events (and valid highlights) against human expectation near peak_sec."""
     exp_attr = str(expected.get("attribution") or "").strip().lower()
     exp_ev = str(expected.get("event_type") or "").strip().lower()
     exp_weapon_raw = str(expected.get("weapon") or "").strip()
@@ -386,9 +478,72 @@ def check_events_against_expected(
     nearby.sort(key=lambda ev: abs(float(ev["event_time_sec"]) - peak_sec))
     closest = nearby[0] if nearby else None
 
+    valid_highlights = [
+        h for h in (highlights or []) if h.get("is_valid_highlight", True)
+    ]
+    covering_highlights = [
+        h
+        for h in valid_highlights
+        if (
+            float(h["start_sec"]) - time_tolerance_sec <= peak_sec <= float(h["end_sec"]) + time_tolerance_sec
+            or abs(float(h["peak_moment_sec"]) - peak_sec) <= time_tolerance_sec
+        )
+    ]
+    covering_highlights.sort(key=lambda h: abs(float(h["peak_moment_sec"]) - peak_sec))
+    closest_hl = covering_highlights[0] if covering_highlights else None
+
+    # Timing deviation cases require peak (and highlight clip bounds when present) to fall within tolerance.
+    if case_type == "wrong_timing" and exp_attr != "none":
+        exp_start = (
+            float(source_range["start_sec"])
+            if isinstance(source_range, dict) and source_range.get("start_sec") is not None
+            else None
+        )
+        exp_end = (
+            float(source_range["end_sec"])
+            if isinstance(source_range, dict) and source_range.get("end_sec") is not None
+            else None
+        )
+        if covering_highlights:
+            for h in covering_highlights:
+                peak_ok = abs(float(h["peak_moment_sec"]) - peak_sec) <= time_tolerance_sec
+                start_ok = exp_start is None or abs(float(h["start_sec"]) - exp_start) <= time_tolerance_sec
+                end_ok = exp_end is None or abs(float(h["end_sec"]) - exp_end) <= time_tolerance_sec
+                if peak_ok and start_ok and end_ok:
+                    return {
+                        "passed": True,
+                        "matched_event": closest,
+                        "matched_highlight": h,
+                        "detail": "爆点与高光起止区间均在时间容差内",
+                    }
+            return {
+                "passed": False,
+                "matched_event": closest,
+                "matched_highlight": closest_hl,
+                "detail": "高光爆点或起止区间仍超出时间容差",
+            }
+        timed_events = (
+            [ev for ev in nearby if ev.get("attribution") == exp_attr]
+            if exp_attr in {"player", "uncertain"}
+            else nearby
+        )
+        if timed_events:
+            return {
+                "passed": True,
+                "matched_event": timed_events[0],
+                "detail": "事件爆点已落入时间容差内",
+            }
+        return {
+            "passed": False,
+            "matched_event": closest,
+            "matched_highlight": closest_hl,
+            "detail": "爆点或高光区间超出时间容差",
+        }
+
     # Strictly distinguish "no kill occurred at all" (false_positive / attribution=none)
-    # from "a kill occurred, but belonged to a teammate".
-    if exp_attr == "none" or case_type == "false_positive" or exp_ev == "none":
+    # from "a kill occurred, but belonged to a teammate" and from valid no-kill scenes.
+    is_no_kill_confirm = case_type == "confirm_correct" and exp_attr == "player" and exp_ev == "none"
+    if exp_attr == "none" or case_type == "false_positive" or (exp_ev == "none" and not is_no_kill_confirm):
         if nearby:
             return {
                 "passed": False,
@@ -398,13 +553,52 @@ def check_events_against_expected(
                     f"事件={closest.get('event_type')}），审片队列仍会展示该假候选"
                 ),
             }
+        if closest_hl is not None:
+            return {
+                "passed": False,
+                "matched_event": None,
+                "matched_highlight": closest_hl,
+                "detail": (
+                    f"误报高光仍存在（{closest_hl.get('category', '')}，"
+                    f"score={closest_hl.get('score', 0)}），审片队列仍会推荐该假高光"
+                ),
+            }
         return {
             "passed": True,
             "matched_event": None,
             "detail": "误报已消除，未产出假事件",
         }
 
+    if is_no_kill_confirm:
+        if closest_hl is not None:
+            return {
+                "passed": True,
+                "matched_event": closest,
+                "matched_highlight": closest_hl,
+                "detail": "命中有效无击杀高光片段",
+            }
+        if highlights is None:
+            return {
+                "passed": None,
+                "manual_review": True,
+                "matched_event": closest,
+                "detail": "缺少高光片段信息，需人工复核",
+            }
+        return {
+            "passed": False,
+            "matched_event": closest,
+            "matched_highlight": None,
+            "detail": "未在容差窗口内产出有效高光片段",
+        }
+
     if exp_attr == "player":
+        if case_type == "wrong_weapon" and not exp_weapon_norm:
+            return {
+                "passed": None,
+                "manual_review": True,
+                "matched_event": closest,
+                "detail": "未填写期望武器，需人工复核",
+            }
         player_matches = [ev for ev in nearby if ev.get("attribution") == "player"]
         if not player_matches:
             return {
@@ -444,6 +638,14 @@ def check_events_against_expected(
                 "matched_event": player_fp[0],
                 "detail": "仍错误归属为玩家",
             }
+        combat_hl = [h for h in covering_highlights if h.get("category") != "搞笑下饭"]
+        if combat_hl:
+            return {
+                "passed": False,
+                "matched_event": closest,
+                "matched_highlight": combat_hl[0],
+                "detail": "仍产出有效战斗高光（队友操作未被拦截）",
+            }
         return {
             "passed": True,
             "matched_event": closest,
@@ -456,7 +658,12 @@ def check_events_against_expected(
             return {"passed": True, "matched_event": unc_matches[0], "detail": "已正确标为待确认"}
         return {"passed": False, "matched_event": closest, "detail": "未标为待确认"}
 
-    return {"passed": True, "matched_event": closest, "detail": "无硬归属约束"}
+    return {
+        "passed": None,
+        "manual_review": True,
+        "matched_event": closest,
+        "detail": "无明确自动判定约束，需人工复核",
+    }
 
 
 def diagnose_case_stage(case: dict[str, Any], *, time_tolerance_sec: float = 2.0) -> dict[str, Any]:
@@ -464,10 +671,28 @@ def diagnose_case_stage(case: dict[str, Any], *, time_tolerance_sec: float = 2.0
     raw_dict = case.get("raw_model_output")
     rule_dict = case.get("rule_output")
     expected = case["human_expected"]
-    peak_sec = float(case["source_range"]["peak_sec"])
-    win_start = float((case.get("window_range") or {}).get("start_sec") or 0.0)
+    source_range = case.get("source_range") or {}
+    peak_sec = float(source_range["peak_sec"])
+    wr = case.get("window_range") or {}
+    win_start = float(wr.get("start_sec") or 0.0)
+    win_end = float(wr["end_sec"]) if wr.get("end_sec") is not None else None
 
     if not raw_dict:
+        probe_check = check_events_against_expected(
+            [],
+            expected,
+            peak_sec,
+            time_tolerance_sec=time_tolerance_sec,
+            highlights=[],
+            source_range=source_range,
+        )
+        if probe_check.get("manual_review"):
+            return {
+                "stage": "manual_review",
+                "raw_passed": None,
+                "rule_passed": None,
+                "summary": probe_check["detail"],
+            }
         return {
             "stage": "coarse_or_missing_window",
             "raw_passed": False,
@@ -476,9 +701,18 @@ def diagnose_case_stage(case: dict[str, Any], *, time_tolerance_sec: float = 2.0
         }
 
     raw_events = _events_from_raw(raw_dict, win_start)
-    raw_check = check_events_against_expected(raw_events, expected, peak_sec, time_tolerance_sec=time_tolerance_sec)
+    raw_highlights = _highlights_from_raw(raw_dict, win_start, win_end)
+    raw_check = check_events_against_expected(
+        raw_events,
+        expected,
+        peak_sec,
+        time_tolerance_sec=time_tolerance_sec,
+        highlights=raw_highlights,
+        source_range=source_range,
+    )
 
     rule_events = _events_from_rule_output(rule_dict, win_start)
+    rule_highlights = _highlights_from_rule_output(rule_dict, win_start, win_end)
     if rule_events is None:
         oj = case.get("original_judgment")
         if oj and oj.get("peak_moment_sec") is not None:
@@ -492,7 +726,24 @@ def diagnose_case_stage(case: dict[str, Any], *, time_tolerance_sec: float = 2.0
             ]
         else:
             rule_events = []
-    rule_check = check_events_against_expected(rule_events, expected, peak_sec, time_tolerance_sec=time_tolerance_sec)
+    if rule_highlights is None:
+        rule_highlights = raw_highlights
+    rule_check = check_events_against_expected(
+        rule_events,
+        expected,
+        peak_sec,
+        time_tolerance_sec=time_tolerance_sec,
+        highlights=rule_highlights,
+        source_range=source_range,
+    )
+
+    if raw_check.get("manual_review") or rule_check.get("manual_review"):
+        return {
+            "stage": "manual_review",
+            "raw_passed": None,
+            "rule_passed": None,
+            "summary": raw_check.get("detail") or rule_check.get("detail") or "无明确自动判定约束，需人工复核",
+        }
 
     if raw_check["passed"] and not rule_check["passed"]:
         return {
@@ -546,7 +797,14 @@ def replay_bad_cases_rules(
         else cases_bundle_or_path
     )
     results: list[dict[str, Any]] = []
-    counts = {"fixed": 0, "regressed": 0, "still_passing": 0, "still_failing": 0, "skipped": 0}
+    counts = {
+        "fixed": 0,
+        "regressed": 0,
+        "still_passing": 0,
+        "still_failing": 0,
+        "manual_review": 0,
+        "skipped": 0,
+    }
 
     for case in bundle.get("cases", []):
         diag = diagnose_case_stage(case, time_tolerance_sec=time_tolerance_sec)
@@ -569,13 +827,34 @@ def replay_bad_cases_rules(
         raw_model = FineScanResult.model_validate(raw_dict)
         new_eval = rule_fn(raw_model, window_start=ws, window_end=we)
         new_events = [ev.model_dump() for ev in new_eval.events]
+        new_highlights = _highlights_from_raw(new_eval.resolved_result.model_dump(), ws, we)
         peak_sec = float(case["source_range"]["peak_sec"])
         new_check = check_events_against_expected(
             new_events,
             case["human_expected"],
             peak_sec,
             time_tolerance_sec=time_tolerance_sec,
+            highlights=new_highlights,
+            source_range=case.get("source_range"),
         )
+        if new_check.get("manual_review") or diag.get("stage") == "manual_review":
+            counts["manual_review"] += 1
+            results.append(
+                {
+                    "case_id": case["case_id"],
+                    "video_name": case["video_name"],
+                    "case_type": case["human_expected"]["case_type"],
+                    "peak_sec": peak_sec,
+                    "status": "manual_review",
+                    "diagnosis": diag,
+                    "old_passed": diag.get("rule_passed"),
+                    "new_passed": None,
+                    "new_rule_version": new_eval.rule_version,
+                    "new_detail": new_check["detail"],
+                    "new_matched_event": new_check.get("matched_event"),
+                }
+            )
+            continue
         old_passed = bool(diag["rule_passed"])
         status = _classify_delta(old_passed, bool(new_check["passed"]))
         counts[status] += 1
@@ -591,7 +870,7 @@ def replay_bad_cases_rules(
                 "new_passed": bool(new_check["passed"]),
                 "new_rule_version": new_eval.rule_version,
                 "new_detail": new_check["detail"],
-                "new_matched_event": new_check["matched_event"],
+                "new_matched_event": new_check.get("matched_event"),
             }
         )
 
@@ -602,6 +881,7 @@ def replay_bad_cases_rules(
         "summary": counts,
         "fixed_cases": [r for r in results if r["status"] == "fixed"],
         "regressed_cases": [r for r in results if r["status"] == "regressed"],
+        "manual_review_cases": [r for r in results if r["status"] == "manual_review"],
         "results": results,
     }
 
@@ -711,7 +991,14 @@ def replay_bad_cases_windows(
     total_usd = 0.0
 
     results: list[dict[str, Any]] = []
-    counts = {"fixed": 0, "regressed": 0, "still_passing": 0, "still_failing": 0, "skipped": 0}
+    counts = {
+        "fixed": 0,
+        "regressed": 0,
+        "still_passing": 0,
+        "still_failing": 0,
+        "manual_review": 0,
+        "skipped": 0,
+    }
 
     for case in bundle.get("cases", []):
         diag = diagnose_case_stage(case, time_tolerance_sec=time_tolerance_sec)
@@ -761,13 +1048,37 @@ def replay_bad_cases_windows(
 
         new_eval = window_eval_cache[cache_key]
         new_events = [ev.model_dump() for ev in new_eval.events]
+        new_highlights = _highlights_from_raw(new_eval.resolved_result.model_dump(), ws, we)
         peak_sec = float(case["source_range"]["peak_sec"])
         new_check = check_events_against_expected(
             new_events,
             case["human_expected"],
             peak_sec,
             time_tolerance_sec=time_tolerance_sec,
+            highlights=new_highlights,
+            source_range=case.get("source_range"),
         )
+        if new_check.get("manual_review") or diag.get("stage") == "manual_review":
+            counts["manual_review"] += 1
+            results.append(
+                {
+                    "case_id": case["case_id"],
+                    "video_name": case["video_name"],
+                    "case_type": case["human_expected"]["case_type"],
+                    "peak_sec": peak_sec,
+                    "window_range": {"start_sec": ws, "end_sec": we},
+                    "status": "manual_review",
+                    "diagnosis": diag,
+                    "old_passed": diag.get("rule_passed"),
+                    "new_passed": None,
+                    "new_model": config.gemini.fine_model,
+                    "new_prompt_version": compute_fine_prompt_version(FINE_SYSTEM_PROMPT, build_fine_user_prompt(1.0, "")),
+                    "new_rule_version": new_eval.rule_version,
+                    "new_detail": new_check["detail"],
+                    "new_matched_event": new_check.get("matched_event"),
+                }
+            )
+            continue
         old_passed = bool(diag["rule_passed"])
         status = _classify_delta(old_passed, bool(new_check["passed"]))
         counts[status] += 1
@@ -786,7 +1097,7 @@ def replay_bad_cases_windows(
                 "new_prompt_version": compute_fine_prompt_version(FINE_SYSTEM_PROMPT, build_fine_user_prompt(1.0, "")),
                 "new_rule_version": new_eval.rule_version,
                 "new_detail": new_check["detail"],
-                "new_matched_event": new_check["matched_event"],
+                "new_matched_event": new_check.get("matched_event"),
             }
         )
 
@@ -800,6 +1111,7 @@ def replay_bad_cases_windows(
         "summary": counts,
         "fixed_cases": [r for r in results if r["status"] == "fixed"],
         "regressed_cases": [r for r in results if r["status"] == "regressed"],
+        "manual_review_cases": [r for r in results if r["status"] == "manual_review"],
         "results": results,
     }
 

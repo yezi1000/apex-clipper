@@ -625,7 +625,7 @@ class ApexMatchScanner:
                 for valid, record in scene_records(video_path, window["start"], window["end"], result):
                     if valid and record.score >= self.config.library.min_score_to_keep:
                         fine_records.append(record)
-            saved = self.db.add_highlights(video_id, fine_records, replace=True)
+            saved = self.db.add_highlights(video_id, fine_records, replace=bool(windows) or force)
         self._log(
             f"[完成] {video_path.name} 共入库 {len(saved)} 条高质量高光片段 | "
             f"模型消耗: in={acc.total_input_tokens / 1000:.1f}K, out+think={acc.total_output_tokens / 1000:.1f}K, "

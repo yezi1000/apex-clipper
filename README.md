@@ -68,6 +68,11 @@ apex-clipper review
 # 也可以另开终端，在原配置目录执行。--windows 使用审片台显示的区间 ID
 apex-clipper scan "D:/Apex/第一局.mp4" --stage fine --windows 1,3
 apex-clipper scan "D:/Apex" --stage fine
+
+# 导出审片台人工纠错/漏检 bad case，并按规则/受影响区间定向回放或对照混合粗扫
+apex-clipper export-cases -o data/bad_cases.json --include-clips
+apex-clipper replay-cases data/bad_cases.json --mode rules
+apex-clipper eval-coarse data/bad_cases.json --run-fine
 ```
 
 - **素材库**支持逐杀、整波、手动素材和跨录像搜索。普通击倒可以入选；归属不清的淘汰单列待确认。旧库首次打开时从已有高光及击倒记录生成列表。历史漏检需要补标或重扫。
