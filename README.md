@@ -64,16 +64,27 @@ flowchart TD
 ```powershell
 # 可传多个文件或目录。分开执行时，粗扫会显示区间 ID
 apex-clipper scan "D:/Apex/第一局.mp4" "D:/Apex/第二局.mp4" --stage coarse
+# 试验本地混合粗扫（0 云端粗扫上传，默认策略仍为 cloud）
+apex-clipper scan "D:/Apex/第一局.mp4" --coarse-strategy hybrid --stage coarse
 apex-clipper review
 # 也可以另开终端，在原配置目录执行。--windows 使用审片台显示的区间 ID
 apex-clipper scan "D:/Apex/第一局.mp4" --stage fine --windows 1,3
 apex-clipper scan "D:/Apex" --stage fine
 
-# 导出审片台人工纠错/漏检 bad case，并按规则/受影响区间定向回放或对照混合粗扫
+# 导出审片台人工纠错/漏检 bad case（--include-clips 可附带离线校验短片）
 apex-clipper export-cases -o data/bad_cases.json --include-clips
+# 改规则/提示词/模型后定向回放：rules（零费用规则快回放）| api（仅重跑受影响区间）| bridge（导出零 API 回放清单）
 apex-clipper replay-cases data/bad_cases.json --mode rules
-apex-clipper eval-coarse data/bad_cases.json --run-fine
+apex-clipper replay-cases data/bad_cases.json --mode api -o data/replay_report.json
+apex-clipper replay-cases data/bad_cases.json --mode bridge -o data/replay_fine_manifest.json
+# 对比云端粗扫 (cloud) 与本地混合粗扫 (hybrid)：默认离线比覆盖率，加 --run-fine 跑完整精析对照
+apex-clipper eval-coarse data/bad_cases.json
+apex-clipper eval-coarse data/bad_cases.json --run-fine -o data/eval_coarse.json
 ```
+
+> **审片台 (`review`) vs 静态看板 (`dashboard`) 的定位区分**：
+> - **`apex-clipper review`**（主工作台，由 `review_server.py` + `review.html`/`review.js` 提供）：实时读写 SQLite，支持服务端分页筛选、归属冲突人工确认、入/爆/出点微调、跨局剪辑单编排与播放器内 bad case 标注（按 `M` 键）。
+> - **`apex-clipper dashboard`**（静态离线快照，由 `dashboard.py` 生成单文件 `output/index.html`）：无需启动本地服务，适合离线只读浏览已入库高光、归档短片预览与快速复制导出命令。
 
 - **素材库**支持逐杀、整波、手动素材和跨录像搜索。普通击倒可以入选；归属不清的淘汰单列待确认。旧库首次打开时从已有高光及击倒记录生成列表。历史漏检需要补标或重扫。
 - **原片审片**从爆点前约 3 秒定位。用 I / P / O 将当前播放位置设为入点、爆点、出点，点击“保存切点”。K 收藏，X 看下一条，Z 撤销上一次审核。浏览器无法解码原片时使用“兼容预览”转码附近 30 秒；上方切点以原片秒数为准。
@@ -228,33 +239,137 @@ apex-clipper export-mp4 --min-score 8.0 --aspect 9:16 --bgm "D:/Music/phonk.mp3"
 
 ---
 
+### 常用命令速查
+
+| 命令 | 用途 | 常用参数 |
+| :--- | :--- | :--- |
+| `apex-clipper init` | 初始化 `config.yaml` 与 `.env` 模板 | `--force` |
+| `apex-clipper presets` | 查看 `quality` / `balanced` / `budget` 预设与参考费用 | — |
+| `apex-clipper scan <路径...>` | 模式 A 扫描（粗扫/精析/全流程） | `--preset`、`--stage all\|coarse\|fine`、`--windows 1,3`、`--coarse-strategy cloud\|hybrid`、`--service-tier flex`、`--force`、`--archive` |
+| `apex-clipper review [路径...]` | 启动交互式本地审片台（主工作台） | `--port`、`--no-open` |
+| `apex-clipper dashboard` | 生成静态离线只读 HTML 快照（`output/index.html`） | `--open` |
+| `apex-clipper export-cases` | 导出审片台标注的 bad case 数据集（含修订历史） | `-o data/bad_cases.json`、`--include-clips`、`--include-inactive` |
+| `apex-clipper replay-cases <json>` | 定向回放 bad case，报告修复/回退/人工待判 | `--mode rules\|api\|bridge`、`--tolerance 2.0`、`-o` |
+| `apex-clipper eval-coarse <json>` | 对照 `cloud` 与 `hybrid` 粗扫覆盖率、召回与流量 | `--run-fine`、`-o` |
+| `apex-clipper stats` / `list` | 查看库概览、Token 费用、上传流量与多维检索 | `--min-score`、`--weapon`、`--legend`、`--wipe`、`--movement` |
+| `apex-clipper archive` | 无损分类归档短片到 `output/library/` | `--min-score`、`--accurate`、`--overwrite` |
+| `apex-clipper export-jy` / `export-mp4` | 导出剪映草稿或显卡硬编 MP4 | `--cut-list <id>`、`--ids`、`--bgm`、`--aspect 16:9\|9:16`、`--overwrite`、`--flash` |
+| `apex-clipper prepare-coarse` / `prepare-fine` / `import-highlights` | 模式 B 零 API 桥接清单与结果导入 | `--archive`、`--force` |
+
+---
+
+## 核心配置说明（`config.yaml`）
+
+运行 `apex-clipper init` 会从 [config.example.yaml](config.example.yaml) 复制配置模板（不创建也可直接用内置默认值运行）。CLI 显式参数优先级高于配置文件：
+
+| 配置段 | 关键字段 | 默认值 | 说明与推荐值 |
+| :--- | :--- | :---: | :--- |
+| **顶层** | `mode` | `"api"` | `"api"`（独立 Gemini API 命令行）或 `"antigravity"`（零 API 费并行 Subagent） |
+| **`gemini`** | `coarse_model` / `fine_model` | `gemini-3.5-flash-lite` / `gemini-4-hydrogen` | Stage 1 粗扫与 Stage 2 精析模型；`budget` 预设两阶段均用 Flash-Lite |
+| **`gemini`** | `service_tier` | `"standard"` | `"standard"`（实时）、`"flex"`（官方半价，**日常批扫推荐**）、`"priority"`（高优 1.8x） |
+| **`gemini`** | `coarse_processing` | `"static"` | `"static"`（均匀抽帧最稳）或 `"agentic"`（动态时间轴导航，超长片省 Token） |
+| **`gemini`** | `delete_uploaded_files` / `max_retries` | `true` / `3` | 分析结束自动删除 Files API 远端代理文件；失败重试默认复用有效 URI 不重复上传 |
+| **`antigravity`** | `coarse_model_tier` / `fine_model_tier` / `fine_fps` | `flash_lite` / `flash` / `6.0` | 模式 B 子 Agent 档位与精析帧率 |
+| **`proxy`** | **`coarse_strategy`** | **`"cloud"`** | **`"cloud"`（默认稳妥基准，整局云端粗扫）** 或 **`"hybrid"`（试验性本地音频 + 原生 HUD ROI + 低清动态并集，0 粗扫上传，建议先用 `eval-coarse --run-fine` 实测再决定是否切换）** |
+| **`proxy`** | `chunk_duration_sec` / `chunk_overlap_sec` | `480` / `20` | 粗扫分块长度与重叠秒数，避免团战跨块被截断 |
+| **`proxy`** | `coarse_height` / `coarse_fps` | `480` / `1.5` | 粗扫代理清晰度与帧率 |
+| **`proxy`** | `fine_height` / `fine_fps` / `fine_crf` | `1080` / `6.0` / `26` | 精析代理参数；追求性价比可设为 `fine_fps: 3.0`（可省约一半精析 Token） |
+| **`proxy`** | `fine_pad_before_sec` / `fine_pad_after_sec` / `merge_gap_sec` | `5.0` / `4.0` / `10.0` | 候选区间前后扩边与相邻团战合并阈值（秒） |
+| **`proxy`** | `min_audio_rms_db` | `null` | 静音跳过阈值（dB），设为 `null` 关闭以保留静音/低音量单杀 |
+| **`library`** | `db_path` / `cache_dir` / `archive_dir` / `dashboard_path` | `data/highlights.db` 等 | 本地 SQLite 库、临时代理缓存、归档短片与静态看板输出路径 |
+| **`library`** | `min_score_to_keep` | `5.5` | 自动推荐与传统归档分数门槛（1.0–10.0）；审片台仍会保留已识别的普通击倒与待确认事件 |
+| **`export`** | `video_encoder` / `default_fps` / `crf` | `"auto"` / `60` / `18` | `auto` 自动探测 NVENC / AMF / QSV 硬编，不可用时回退 `libx264` |
+| **`export`** | `bgm_volume` / `duck_bgm_on_peak` / `duck_bgm_factor` | `0.45` / `true` / `0.45` | 混剪音量与击杀爆点 BGM 闪避（ducking）参数 |
+| **`export`** | `jianying_draft_root` | `""` | 留空自动探测 Windows 剪映默认草稿目录，未安装时输出至 `output/jianying_drafts` |
+
+---
+
+## 数据架构与事件归属模型
+
+- **事件发现、HUD 归属与 Bad Case 判定**：详见 [docs/architecture.md](docs/architecture.md)。
+  - 每个精析区间严格分离 **`raw`（不可变原始模型输出） / `rule`（`hud_rule_v2` 确定性规则输出） / `resolved`（生效视图）** 三态；
+  - 画面反馈与右上角 HUD 计数冲突时，事件**不会静默删除**，而是写入 `window_events` 并携带 `before_frame_sec` / `after_frame_sec` 锚点转入审片台 **`uncertain`（待确认）** 队列；
+  - `replay-cases` 同时校验 `events` 与有效 `highlights`，涵盖 `false_positive`（含 `uncertain_remaining` 标记）、`teammate_kill`、`wrong_weapon`、`wrong_timing`、`confirm_correct`（含无击杀高光）与 `manual_review`（未知/无约束类型不静默通过）。
+- **SQLite 数据库与迁移机制**：详见 [docs/database.md](docs/database.md)。
+  - 单库（默认 `data/highlights.db`）包含 **15 张表**（覆盖原片/高光、Token 账本、上传流量、分块断点缓存、粗扫批次、事件明细、索引化素材库、武器映射、人工编辑、剪辑单与标注修订历史），默认开启 **WAL** 模式；
+  - 旧库升级采用幂等列迁移 + 逐视频 SQLite `SAVEPOINT` 隔离（`schema_meta` 跟踪进度），单条坏数据不会阻断整库打开。
+
+---
+
 ## 项目目录结构
 
 ```text
 apex-clipper/
 ├── .agents/skills/apex-clipper/
-│   └── SKILL.md                  # Antigravity 项目级 Skill（克隆即自动发现）
+│   └── SKILL.md                  # Antigravity 项目级 Skill（含扫描/审片/标注/回放工作流）
+├── .github/workflows/
+│   └── ci.yml                    # GitHub Actions CI（ruff、node --check、pytest）
+├── docs/
+│   ├── architecture.md           # 事件发现、HUD 归属三态与 Bad Case 判定口径
+│   └── database.md               # SQLite 15 张表结构、WAL 与 SAVEPOINT 迁移说明
 ├── workflows/
 │   └── antigravity_scan.py       # Antigravity 零 API 费并行 Subagent 工作流
 ├── src/apex_clipper/
+│   ├── __init__.py               # 包元信息与统一版本号
+│   ├── py.typed                  # PEP 561 类型标记
 │   ├── config.py                 # 配置加载、双模式与 quality/balanced/budget 预设
 │   ├── schemas.py                # Apex 专属结构化输出 Schema 与 MM:SS.s 时间码解析
+│   ├── schema.py                 # 统一 SQLite DDL、列级迁移与 SAVEPOINT 资产迁移
+│   ├── intervals.py              # 候选团战区间扩边、合并与长区间拆分（无循环依赖）
 │   ├── prompts.py                # 针对 Apex 碎甲/击倒/灭队/换甲/身法优化的双阶段提示词
+│   ├── attribution.py            # 确定性 HUD 归属核验规则（hud_rule_v2，非破坏性）
 │   ├── ffmpeg_utils.py           # FFprobe、黄字时间码代理压制、硬编探测与无损切剪
-│   ├── gemini_client.py          # Gemini Interactions API + Files API + Flex 层封装
+│   ├── gemini_client.py          # Gemini Interactions API + Files API 上传复用封装
 │   ├── pricing.py                # 真实 interaction.usage 提取与 USD/CNY 费用计算
-│   ├── scanner.py                # 模式 A：两阶段扫描编排与断点缓存
+│   ├── hybrid_coarse.py          # 试验性本地混合粗扫（音频+HUD ROI+低清动态）与 A/B 评测
+│   ├── scanner.py                # 模式 A：两阶段扫描编排、分块断点续跑与流量计量
 │   ├── bridge.py                 # 模式 B：零 API 本地代理清单与导入桥接层
-│   ├── database.py               # SQLite 高光素材库与 API 费用账本
-│   ├── dashboard.py              # 本地静态暗黑 HTML 可视化筛选预览看板
+│   ├── database.py               # SQLite 连接管理、高光素材库与费用/流量账本
+│   ├── materials.py              # 精析区间持久化与索引化审片素材同步
+│   ├── review.py                 # 审片素材分页查询、增量编辑、剪辑单与坏例标注服务
+│   ├── review_server.py          # 交互式本地审片台 HTTP 服务与受控原片流媒体
+│   ├── review.html               # 本地审片台 HTML 结构与样式
+│   ├── review.js                 # 本地审片台前端交互脚本（由 /review.js 提供）
+│   ├── bad_cases.py              # Bad Case 导出、环节诊断与 rules/api/bridge 定向回放
+│   ├── dashboard.py              # 本地静态离线只读 HTML 快照看板（output/index.html）
 │   ├── beat_sync.py              # BGM BPM/鼓点/Drop 检测与 peak_moment 自动卡点
 │   ├── export_ffmpeg.py          # 分类无损归档 + FFmpeg 16:9 / 9:16 自动混剪引擎
 │   ├── export_jianying.py        # pyJianYingDraft 原生剪映草稿导出引擎
 │   └── cli.py                    # Typer + Rich 统一命令行入口
-├── tests/                        # 自动化单元测试与真实 FFmpeg / 剪映端到端测试
+├── tests/
+│   ├── conftest.py               # 共享 pytest fixtures、mock API、合成媒体与 JS 辅助
+│   └── test_*.py                 # 单元测试、前端 JS 回归测试与真实 FFmpeg/剪映端到端测试
+├── CHANGELOG.md                  # 版本变更日志
 ├── config.example.yaml           # 完整中文注释配置模板
 ├── .env.example                  # API Key 模板
-└── pyproject.toml
+├── .gitattributes                # 跨平台换行符规范
+└── pyproject.toml                # 构建、PEP 639 许可证、pytest/ruff/mypy 配置
+```
+
+---
+
+## 开发与测试指南
+
+### 环境依赖
+- **Python 3.10+**，安装开发依赖：`pip install -e ".[dev]"`（含 `pytest`、`ruff`、`mypy`）。
+- **FFmpeg & FFprobe**（需在 `PATH` 中）：运行端到端媒体合成、代理切分、混合粗扫与导出测试所需。
+- **Node.js 18+**（需在 `PATH` 中）：用于校验 `review.js` 语法并执行前端交互回归测试；若本地未安装 Node.js，相关前端用例会自动 `pytest.skip`，不会伪造通过。
+
+### 常用测试与检查命令
+
+```powershell
+# 1. 快速回归子集（跳过 FFmpeg 媒体合成用例，约 8 秒完成）
+.\.venv\Scripts\python.exe -m pytest -m "not slow" -q
+
+# 2. 运行单个测试文件
+.\.venv\Scripts\python.exe -m pytest tests/test_engineering_checks.py -q
+
+# 3. 运行全量测试套件（含真实 FFmpeg / 剪映草稿端到端测试，约 70–90 秒）
+.\.venv\Scripts\python.exe -m pytest -q
+
+# 4. 静态检查（Python lint + 前端 JS 语法检查）
+ruff check src tests
+node --check src/apex_clipper/review.js
 ```
 
 ---
