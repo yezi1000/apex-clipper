@@ -119,6 +119,106 @@ def _row_to_annotation(row, *, include_raw: bool = False) -> dict[str, Any]:
     return out
 
 
+def _annotation_evidence(conn, video_id, asset_key, peak, threshold):
+    window_row = None
+    model_judgment: dict[str, Any] = {}
+    if asset_key:
+        a_row = conn.execute(
+            "SELECT * FROM review_assets WHERE key=? AND video_id=?", (asset_key, video_id)
+        ).fetchone()
+        if a_row is None:
+            raise ValueError("素材与录像不匹配")
+        asset = row_to_review_asset(a_row, threshold=threshold)
+        rec = asset["record"]
+        model_judgment = {
+            "asset_key": asset["key"],
+            "kind": asset["kind"],
+            "event_type": asset.get("event_type", ""),
+            "start_sec": rec["start_sec"],
+            "peak_moment_sec": rec["peak_moment_sec"],
+            "end_sec": rec["end_sec"],
+            "score": rec.get("score", 0.0),
+            "category": rec.get("category", ""),
+            "weapons": rec.get("weapons", []),
+            "hook_caption": rec.get("hook_caption", ""),
+            "uncertain": bool(asset.get("uncertain")),
+            "raw_attribution": asset.get("raw_attribution", ""),
+            "attribution": "uncertain" if asset.get("uncertain") else "player",
+            "conflict": bool(asset.get("conflict")),
+            "rule_action": asset.get("rule_action", ""),
+            "rule_reason": asset.get("rule_reason", ""),
+            "before_frame_sec": asset.get("before_frame_sec"),
+            "after_frame_sec": asset.get("after_frame_sec"),
+        }
+        if asset.get("window_id") is not None:
+            window_row = conn.execute(
+                "SELECT * FROM review_windows WHERE id=? AND start<=? AND end>=?",
+                (int(asset["window_id"]), peak, peak),
+            ).fetchone()
+
+    if window_row is None:
+        window_row = conn.execute(
+            """
+            SELECT * FROM review_windows
+            WHERE video_id = ? AND start <= ? AND end >= ?
+            ORDER BY (end - start) ASC, id ASC
+            LIMIT 1
+            """,
+            (video_id, peak, peak),
+        ).fetchone()
+
+    window = dict(window_row) if window_row is not None else {}
+    return {
+        "window_id": window.get("id"),
+        "window_start_sec": window.get("start"),
+        "window_end_sec": window.get("end"),
+        "window_hint": window.get("hint") or "",
+        "raw_model_output_json": window.get("raw_result") or window.get("result"),
+        "rule_output_json": window.get("rule_result"),
+        "model_judgment_json": json.dumps(model_judgment, ensure_ascii=False),
+        "model": window.get("model") or "",
+        "prompt_version": window.get("prompt_version") or "",
+        "schema_version": window.get("schema_version") or "",
+        "rule_version": window.get("rule_version") or "",
+    }
+
+
+def _rebind_annotation(conn, row, key, missed, peak, threshold):
+    # Retain the original model evidence in the revision it belonged to.
+    conn.execute(
+        "UPDATE annotation_revisions SET snapshot_json=? WHERE annotation_id=? AND revision=?",
+        (json.dumps(_row_to_annotation(row, include_raw=True), ensure_ascii=False),
+         row["id"], row["revision"]),
+    )
+    evidence = _annotation_evidence(conn, row["video_id"], key, peak, threshold)
+    fields = ", ".join(f"{name}=?" for name in evidence)
+    conn.execute(
+        f"UPDATE review_annotations SET {fields}, asset_key=?, is_missed=?, source_time_sec=? WHERE id=?",
+        (*evidence.values(), key, int(missed), peak, row["id"]),
+    )
+
+
+def migrate_missed_annotations(conn):
+    if conn.execute("SELECT 1 FROM schema_meta WHERE key='missed_annotation_evidence_v1'").fetchone():
+        return
+    rows = conn.execute(
+        """SELECT * FROM review_annotations
+           WHERE revision > 1 AND substr(case_type,1,7)='missed_'
+             AND (is_missed=0 OR asset_key!='' OR peak_sec NOT BETWEEN window_start_sec AND window_end_sec)"""
+    ).fetchall()
+    for row in rows:
+        _rebind_annotation(conn, row, "", True, row["peak_sec"], 5.5)
+        now = _now_iso()
+        conn.execute("UPDATE review_annotations SET revision=revision+1, updated_at=? WHERE id=?", (now, row["id"]))
+        saved = conn.execute("SELECT * FROM review_annotations WHERE id=?", (row["id"],)).fetchone()
+        conn.execute(
+            "INSERT INTO annotation_revisions(annotation_id, revision, action, snapshot_json, created_at) "
+            "VALUES (?,?,?,?,?)",
+            (row["id"], saved["revision"], "repair", json.dumps(_row_to_annotation(saved), ensure_ascii=False), now),
+        )
+    conn.execute("INSERT INTO schema_meta(key,value) VALUES ('missed_annotation_evidence_v1','1')")
+
+
 class ReviewLibrary:
     def __init__(self, db, threshold=5.5):
         self.db = db
@@ -146,7 +246,7 @@ class ReviewLibrary:
         else:
             clauses.append("a.status != 'rejected'")
             if status_filter == "rec":
-                clauses.append("a.is_valid_scene = 1 AND a.score >= ?")
+                clauses.append("a.is_valid_scene = 1 AND (a.conflict = 0 OR a.confirmed = 1) AND a.score >= ?")
                 params.append(self.threshold)
             elif status_filter == "uncertain":
                 clauses.append("a.uncertain = 1")
@@ -349,7 +449,7 @@ class ReviewLibrary:
                         """
                         SELECT * FROM review_assets
                         WHERE video_id IN (SELECT id FROM source_videos WHERE file_path IS NOT NULL)
-                          AND is_valid_scene = 1
+                          AND is_valid_scene = 1 AND (conflict = 0 OR confirmed = 1)
                           AND score >= ?
                           AND status != 'rejected'
                         ORDER BY score DESC, video_id ASC, peak_moment_sec ASC
@@ -490,6 +590,7 @@ class ReviewLibrary:
                     item["status"] = data["status"]
                 if data.get("confirm"):
                     item.update(confirmed=True, uncertain=False)
+                    item["recommended"] = item["is_valid_scene"] and record["score"] >= self.threshold
                 conn.execute(
                     "INSERT OR REPLACE INTO review_edits VALUES (?,?)",
                     (item["key"], json.dumps(item, ensure_ascii=False)),
@@ -628,82 +729,15 @@ class ReviewLibrary:
             bounds = trim({}, start, peak, end, duration)
 
             asset_key = str(data.get("asset_key") or "").strip()
-            is_missed = bool(
-                data.get("is_missed", case_type.startswith("missed_") or not asset_key)
-            )
+            is_missed = case_type.startswith("missed_") or bool(data.get("is_missed", not asset_key))
             expected_attr = str(data.get("expected_attribution") or "").strip()
             expected_ev = str(data.get("expected_event_type") or "").strip()
             expected_weapon = str(data.get("expected_weapon") or "").strip()
             note = str(data.get("note") or "").strip()
 
-            window_row = None
-            model_judgment: dict[str, Any] = {}
-            if asset_key and not is_missed:
-                a_row = conn.execute(
-                    "SELECT * FROM review_assets WHERE key=?", (asset_key,)
-                ).fetchone()
-                if a_row is not None:
-                    asset = row_to_review_asset(a_row, threshold=self.threshold)
-                    rec = asset["record"]
-                    model_judgment = {
-                        "asset_key": asset["key"],
-                        "kind": asset["kind"],
-                        "event_type": asset.get("event_type", ""),
-                        "start_sec": rec["start_sec"],
-                        "peak_moment_sec": rec["peak_moment_sec"],
-                        "end_sec": rec["end_sec"],
-                        "score": rec.get("score", 0.0),
-                        "category": rec.get("category", ""),
-                        "weapons": rec.get("weapons", []),
-                        "hook_caption": rec.get("hook_caption", ""),
-                        "uncertain": bool(asset.get("uncertain")),
-                        "raw_attribution": asset.get("raw_attribution", ""),
-                        "attribution": "uncertain" if asset.get("uncertain") else "player",
-                        "conflict": bool(asset.get("conflict")),
-                        "rule_action": asset.get("rule_action", ""),
-                        "rule_reason": asset.get("rule_reason", ""),
-                        "before_frame_sec": asset.get("before_frame_sec"),
-                        "after_frame_sec": asset.get("after_frame_sec"),
-                    }
-                    if asset.get("window_id") is not None:
-                        window_row = conn.execute(
-                            "SELECT * FROM review_windows WHERE id=?",
-                            (int(asset["window_id"]),),
-                        ).fetchone()
-
-            if window_row is None:
-                window_row = conn.execute(
-                    """
-                    SELECT * FROM review_windows
-                    WHERE video_id = ? AND start <= ? AND end >= ?
-                    ORDER BY (end - start) ASC
-                    LIMIT 1
-                    """,
-                    (int(v_row["id"]), bounds["peak_moment_sec"], bounds["peak_moment_sec"]),
-                ).fetchone()
-
-            raw_model_output_json = None
-            rule_output_json = None
-            window_id = None
-            win_start = None
-            win_end = None
-            win_hint = ""
-            model = ""
-            prompt_ver = ""
-            schema_ver = ""
-            rule_ver = ""
-
-            if window_row is not None:
-                window_id = int(window_row["id"])
-                win_start = float(window_row["start"])
-                win_end = float(window_row["end"])
-                win_hint = str(window_row["hint"] or "")
-                raw_model_output_json = window_row["raw_result"] or window_row["result"]
-                rule_output_json = window_row["rule_result"]
-                model = str(window_row["model"] or "")
-                prompt_ver = str(window_row["prompt_version"] or "")
-                schema_ver = str(window_row["schema_version"] or "")
-                rule_ver = str(window_row["rule_version"] or "")
+            if is_missed:
+                asset_key = ""
+            evidence = _annotation_evidence(conn, v_row["id"], asset_key, peak, self.threshold)
 
             cur = conn.execute(
                 """
@@ -733,10 +767,10 @@ class ReviewLibrary:
                     v_row["file_name"],
                     v_row["file_path"],
                     asset_key,
-                    window_id,
-                    win_start,
-                    win_end,
-                    win_hint,
+                    evidence["window_id"],
+                    evidence["window_start_sec"],
+                    evidence["window_end_sec"],
+                    evidence["window_hint"],
                     round(source_time, 3),
                     round(bounds["start_sec"], 3),
                     round(bounds["peak_moment_sec"], 3),
@@ -747,13 +781,13 @@ class ReviewLibrary:
                     expected_ev,
                     expected_weapon,
                     note,
-                    raw_model_output_json,
-                    rule_output_json,
-                    json.dumps(model_judgment, ensure_ascii=False),
-                    model,
-                    prompt_ver,
-                    schema_ver,
-                    rule_ver,
+                    evidence["raw_model_output_json"],
+                    evidence["rule_output_json"],
+                    evidence["model_judgment_json"],
+                    evidence["model"],
+                    evidence["prompt_version"],
+                    evidence["schema_version"],
+                    evidence["rule_version"],
                     now,
                     now,
                 ),
@@ -801,6 +835,16 @@ class ReviewLibrary:
             expected_weapon = str(data.get("expected_weapon", row["expected_weapon"])).strip()
             note = str(data.get("note", row["note"])).strip()
             new_rev = int(row["revision"]) + 1
+
+            missed = case_type.startswith("missed_") or bool(data.get("is_missed", row["is_missed"]))
+            key = "" if missed else str(data.get("asset_key", row["asset_key"]) or "")
+            same_window = (
+                row["window_start_sec"] is not None
+                and row["window_start_sec"] <= peak <= row["window_end_sec"]
+            )
+            if (key != row["asset_key"] or missed != bool(row["is_missed"])
+                    or (peak != row["peak_sec"] and not same_window)):
+                _rebind_annotation(conn, row, key, missed, peak, self.threshold)
 
             conn.execute(
                 """

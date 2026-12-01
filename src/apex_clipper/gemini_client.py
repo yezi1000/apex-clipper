@@ -36,6 +36,7 @@ class UploadedProxy:
     remote_uri: str
     mime_type: str = "video/mp4"
     uploaded_at: float = 0.0
+    state: str = "ACTIVE"
 
 
 def _strip_json_fences(text: str) -> str:
@@ -115,25 +116,17 @@ class GeminiVideoAnalyzer:
             self._client = genai.Client(api_key=api_key)
         return self._client
 
-    def _upload_and_wait(self, video_path: Path, poll_interval: float = 2.0, timeout_sec: float = 300.0) -> Any:
-        uploaded = self.client.files.upload(file=str(video_path))
-        deadline = time.monotonic() + timeout_sec
-
-        try:
-            while True:
-                state = getattr(uploaded, "state", None)
-                state_name = getattr(state, "name", state)
-                if state_name is None or str(state_name).upper() == "ACTIVE":
-                    return uploaded
-                if str(state_name).upper() in {"FAILED", "ERROR"}:
-                    raise RemoteFileInvalidError(f"Gemini 文件处理失败: {video_path.name} (state={state_name})")
-                if time.monotonic() > deadline:
-                    raise TimeoutError(f"等待 Gemini 视频处理超时 ({timeout_sec}s): {video_path.name}")
-                time.sleep(poll_interval)
-                uploaded = self.client.files.get(name=uploaded.name)
-        except Exception:
-            self._safe_delete_file(uploaded)
-            raise
+    def _wait_until_active(self, proxy: UploadedProxy) -> None:
+        while proxy.state != "ACTIVE":
+            if proxy.state in {"FAILED", "ERROR"}:
+                raise RemoteFileInvalidError(f"Gemini 文件处理失败: {proxy.local_path.name}")
+            if time.monotonic() - proxy.uploaded_at >= 300:
+                raise TimeoutError(f"等待 Gemini 视频处理超时: {proxy.local_path.name}")
+            time.sleep(2)
+            remote = self.client.files.get(name=proxy.remote_name)
+            state = getattr(remote, "state", None)
+            proxy.state = str(getattr(state, "name", state) or "ACTIVE").upper()
+            proxy.remote_uri = getattr(remote, "uri", None) or proxy.remote_uri
 
     def _safe_delete_file(self, uploaded: UploadedProxy | Any) -> None:
         if not self.config.gemini.delete_uploaded_files:
@@ -150,11 +143,11 @@ class GeminiVideoAnalyzer:
         except Exception:
             pass
 
-    def upload_proxy(self, video_path: Path) -> UploadedProxy:
-        """Stage A: upload local proxy video to Gemini Files API and wait until ACTIVE."""
+    def _begin_upload(self, video_path: Path) -> UploadedProxy:
         resolved = Path(video_path).resolve()
         size_bytes = resolved.stat().st_size if resolved.exists() else 0
-        uploaded = self._upload_and_wait(resolved)
+        uploaded = self.client.files.upload(file=str(resolved))
+        state = getattr(uploaded, "state", None)
         return UploadedProxy(
             local_path=resolved,
             file_size_bytes=int(size_bytes),
@@ -162,7 +155,17 @@ class GeminiVideoAnalyzer:
             remote_uri=str(getattr(uploaded, "uri", "") or ""),
             mime_type=str(getattr(uploaded, "mime_type", None) or "video/mp4"),
             uploaded_at=time.monotonic(),
+            state=str(getattr(state, "name", state) or "ACTIVE").upper(),
         )
+
+    def upload_proxy(self, video_path: Path) -> UploadedProxy:
+        proxy = self._begin_upload(video_path)
+        try:
+            self._wait_until_active(proxy)
+        except Exception:
+            self._safe_delete_file(proxy)
+            raise
+        return proxy
 
     def run_inference(
         self,
@@ -302,7 +305,7 @@ class GeminiVideoAnalyzer:
                 try:
                     if uploaded is None:
                         reason = "initial" if task_upload_count == 0 else "remote_expired_reupload"
-                        uploaded = self.upload_proxy(video_path)
+                        uploaded = self._begin_upload(video_path)
                         owns_upload = True
                         is_dup = task_upload_count > 0
                         task_upload_count += 1
@@ -312,6 +315,7 @@ class GeminiVideoAnalyzer:
                         if on_reuse_upload is not None:
                             on_reuse_upload(uploaded)
 
+                    self._wait_until_active(uploaded)
                     interaction, usage = self.run_inference(
                         uploaded,
                         system_prompt=system_prompt,
@@ -335,6 +339,8 @@ class GeminiVideoAnalyzer:
                     ):
                         on_invalid_usage(err_usage)
                     if uploaded is not None and is_remote_file_invalid_error(exc):
+                        if owns_upload:
+                            self._safe_delete_file(uploaded)
                         uploaded = None
                     last_err = exc
                     if attempt < max_retries:

@@ -11,6 +11,7 @@ from typing import Any, Iterator, Optional
 
 from .materials import REVIEW_SCHEMA, migrate_review_assets_if_needed, sync_video_assets_conn
 from .pricing import TokenUsage
+from .review import migrate_missed_annotations
 from .schemas import HighlightRecord, KillEvent
 
 
@@ -154,6 +155,7 @@ class HighlightDatabase:
             if "window_hint" not in ann_cols:
                 conn.execute("ALTER TABLE review_annotations ADD COLUMN window_hint TEXT NOT NULL DEFAULT ''")
             migrate_review_assets_if_needed(conn, failures_out=self.migration_failures)
+            migrate_missed_annotations(conn)
 
     def get_scanned_video(self, file_hash: str) -> Optional[dict[str, Any]]:
         with self._connect() as conn:
@@ -214,7 +216,10 @@ class HighlightDatabase:
             )
             return int(cur.lastrowid)
 
-    def add_highlights(self, video_id: int, records: list[HighlightRecord], *, replace: bool = False) -> list[HighlightRecord]:
+    def add_highlights(
+        self, video_id: int, records: list[HighlightRecord], *, replace: bool = False,
+        preserve_on_empty_scan: bool = False,
+    ) -> list[HighlightRecord]:
         now = _utc_now_iso()
         saved: list[HighlightRecord] = []
         with self._connect() as conn:
@@ -223,7 +228,7 @@ class HighlightDatabase:
                                   (video_id,)).fetchone()
             if source is None or source["file_path"] is None:
                 raise ValueError("录像来源已更改，请重新扫描")
-            if replace or not source["scan_complete"]:
+            if replace or (not source["scan_complete"] and (records or not preserve_on_empty_scan)):
                 conn.execute("DELETE FROM highlights WHERE video_id = ?", (video_id,))
             for rec in records:
                 # Deduplicate overlapping segments from the same video

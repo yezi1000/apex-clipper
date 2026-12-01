@@ -21,7 +21,7 @@ from .ffmpeg_utils import (
     probe_video,
 )
 from .gemini_client import GeminiVideoAnalyzer, UploadedProxy
-from .materials import record_coarse_batch, save_analysis, scene_records, store_windows, windows_for
+from .materials import record_coarse_batch, save_analysis, archive_scene_records, store_windows, windows_for
 from .pricing import TokenUsage, UsageAccumulator
 from .prompts import (
     COARSE_SYSTEM_PROMPT,
@@ -241,7 +241,7 @@ class ApexMatchScanner:
             width=meta.width,
             height=meta.height,
             fps=meta.fps,
-            rescan=force,
+            rescan=force and not window_ids,
         )
 
         if stage == "all" and not force:
@@ -513,6 +513,16 @@ class ApexMatchScanner:
         windows = windows_for(self.db, video_id)
         if window_ids and not window_ids.issubset({w["id"] for w in windows}):
             raise ValueError("区间 ID 与当前录像不符")
+        if force and window_ids:
+            with self.db._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                changed = conn.executemany(
+                    "UPDATE review_windows SET pending=1 WHERE id=? AND video_id=?",
+                    [(wid, video_id) for wid in window_ids],
+                )
+                if changed.rowcount != len(window_ids):
+                    raise ValueError("区间 ID 与当前录像不符")
+                conn.execute("UPDATE source_videos SET scan_complete=0 WHERE id=?", (video_id,))
         if (
             stage == "fine"
             and not force
@@ -621,11 +631,10 @@ class ApexMatchScanner:
         saved = []
         if not any(w["pending"] for w in windows):
             for window in windows:
-                result = FineScanResult.model_validate_json(window["result"])
-                for valid, record in scene_records(video_path, window["start"], window["end"], result):
-                    if valid and record.score >= self.config.library.min_score_to_keep:
-                        fine_records.append(record)
-            saved = self.db.add_highlights(video_id, fine_records, replace=bool(windows) or force)
+                fine_records.extend(archive_scene_records(video_path, window, self.config.library.min_score_to_keep))
+            saved = self.db.add_highlights(
+                video_id, fine_records, replace=bool(windows) or force, preserve_on_empty_scan=not windows,
+            )
         self._log(
             f"[完成] {video_path.name} 共入库 {len(saved)} 条高质量高光片段 | "
             f"模型消耗: in={acc.total_input_tokens / 1000:.1f}K, out+think={acc.total_output_tokens / 1000:.1f}K, "

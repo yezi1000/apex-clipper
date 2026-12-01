@@ -570,11 +570,16 @@ def check_events_against_expected(
         }
 
     if is_no_kill_confirm:
-        if closest_hl is not None:
+        player_kill = next((ev for ev in nearby if ev.get("attribution") == "player"
+                            and ev.get("event_type") in {"knock", "elimination"}), None)
+        if player_kill:
+            return {"passed": False, "matched_event": player_kill, "detail": "无击杀高光仍包含玩家击杀事件"}
+        no_kill_highlight = next((h for h in covering_highlights if not h.get("knock_count")), None)
+        if no_kill_highlight is not None:
             return {
                 "passed": True,
                 "matched_event": closest,
-                "matched_highlight": closest_hl,
+                "matched_highlight": no_kill_highlight,
                 "detail": "命中有效无击杀高光片段",
             }
         if highlights is None:
@@ -606,8 +611,9 @@ def check_events_against_expected(
                 "matched_event": closest,
                 "detail": "未在容差窗口内产出归属玩家的事件",
             }
-        chosen = player_matches[0]
-        if exp_ev in {"knock", "elimination"} and chosen.get("event_type") != exp_ev:
+        typed_matches = [ev for ev in player_matches if ev.get("event_type") == exp_ev]
+        chosen = (typed_matches or player_matches)[0]
+        if exp_ev in {"knock", "elimination"} and not typed_matches:
             return {
                 "passed": False,
                 "matched_event": chosen,
@@ -1131,8 +1137,7 @@ def prepare_replay_manifest(
     )
     cache_dir = config.resolve_path(config.library.cache_dir) / "bad_case_replay"
     cache_dir.mkdir(parents=True, exist_ok=True)
-    seen: set[tuple[str, float, float]] = set()
-    tasks: list[dict[str, Any]] = []
+    tasks_by_window: dict[tuple[str, float, float], dict[str, Any]] = {}
     skipped_cases: list[dict[str, Any]] = []
 
     for case in bundle.get("cases", []):
@@ -1152,29 +1157,28 @@ def prepare_replay_manifest(
             )
             continue
         key = (media_key, ws, we)
-        if key in seen:
+        if key in tasks_by_window:
+            tasks_by_window[key]["case_ids"].append(case["case_id"])
             continue
-        seen.add(key)
         coarse_hint = _case_coarse_hint(case)
-        tasks.append(
-            {
-                "case_id": case["case_id"],
-                "video_hash": str(case.get("video_hash") or media_key),
-                "video_name": case["video_name"],
-                "start_sec": ws,
-                "end_sec": we,
-                "coarse_hint": coarse_hint,
-                "proxy_path": str(proxy_path),
-                "user_prompt": build_fine_user_prompt(max(0.5, we - ws), coarse_hint),
-            }
-        )
+        tasks_by_window[key] = {
+            "case_id": case["case_id"],
+            "case_ids": [case["case_id"]],
+            "video_hash": str(case.get("video_hash") or media_key),
+            "video_name": case["video_name"],
+            "start_sec": ws,
+            "end_sec": we,
+            "coarse_hint": coarse_hint,
+            "proxy_path": str(proxy_path),
+            "user_prompt": build_fine_user_prompt(max(0.5, we - ws), coarse_hint),
+        }
 
     manifest = {
         "stage": "replay_fine",
         "system_prompt": FINE_SYSTEM_PROMPT,
         "schema": inlined_json_schema(FineScanResult),
         "schema_version": FINE_SCHEMA_VERSION,
-        "tasks": tasks,
+        "tasks": list(tasks_by_window.values()),
         "skipped_cases": skipped_cases,
     }
     out = Path(output_manifest).expanduser().resolve()

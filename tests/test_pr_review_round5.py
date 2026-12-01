@@ -387,6 +387,9 @@ def test_t7_zero_candidates_without_force_preserves_existing_highlights(tmp_path
     with db._connect() as conn:
         # Verify replace=bool(windows) or force does NOT wipe existing highlights when scan_complete=1
         assert conn.execute("SELECT COUNT(*) FROM highlights WHERE video_id=?", (vid,)).fetchone()[0] == 1
-    # Directly verify calling add_highlights(vid, [], replace=False) keeps the existing highlight
-    db.add_highlights(vid, [], replace=False)
+    # A previous interrupted scan can leave this flag false while saved highlights still exist.
+    with db._connect() as conn:
+        conn.execute("UPDATE source_videos SET scan_complete=0 WHERE id=?", (vid,))
+    scanner.scan_video(vod, stage="fine", force=False)
     assert len(db.query_highlights()) == 1
+    assert db.get_scanned_video(vh)

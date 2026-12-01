@@ -153,6 +153,8 @@ CREATE INDEX IF NOT EXISTS idx_review_assets_score
  ON review_assets(score DESC, video_id, peak_moment_sec);
 CREATE INDEX IF NOT EXISTS idx_review_assets_window
  ON review_assets(window_id);
+CREATE INDEX IF NOT EXISTS idx_review_assets_unmatched
+ ON review_assets(video_id) WHERE needs_match=1;
 CREATE TABLE IF NOT EXISTS asset_weapons(
  asset_key TEXT NOT NULL REFERENCES review_assets(key) ON DELETE CASCADE,
  weapon TEXT NOT NULL,
@@ -388,6 +390,10 @@ def save_analysis(
 
     with db._connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        previous = conn.execute(
+            "SELECT result IS NOT NULL FROM review_windows WHERE video_id=? AND start=? AND end=?",
+            (video_id, start_r, end_r),
+        ).fetchone()
         if window_id is not None:
             changed = conn.execute(
                 """UPDATE review_windows
@@ -492,7 +498,10 @@ def save_analysis(
                     effective_rule_version,
                 ),
             )
-        sync_video_assets_conn(conn, int(video_id))
+        sync_video_assets_conn(
+            conn, int(video_id),
+            new_window_id=target_window_id if previous is None or not previous[0] else None,
+        )
     return ev
 
 
@@ -672,7 +681,9 @@ def row_to_review_asset(row, *, threshold: float = 5.5) -> dict:
     extra = json.loads(row["extra_json"] or "{}")
     anchor = json.loads(row["anchor_json"] or "[]")
     is_valid_scene = bool(row["is_valid_scene"])
-    recommended = bool(is_valid_scene and float(row["score"]) >= threshold)
+    recommended = bool(
+        is_valid_scene and float(row["score"]) >= threshold and (not row["conflict"] or row["confirmed"])
+    )
     item: dict = {
         "key": row["key"],
         "video_id": int(row["video_id"]),
@@ -714,36 +725,51 @@ def row_to_review_asset(row, *, threshold: float = 5.5) -> dict:
     return item
 
 
-def sync_video_assets_conn(conn, video_id: int, *, threshold: float = 5.5) -> int:
+def sync_video_assets_conn(conn, video_id: int, *, threshold: float = 5.5, new_window_id=None) -> int:
     """Materialize indexed kill/scene/manual review_assets for a single video inside an open transaction."""
     v_row = conn.execute("SELECT * FROM source_videos WHERE id = ?", (int(video_id),)).fetchone()
     if v_row is None or not v_row["file_path"]:
         return 0
     v = dict(v_row)
 
-    windows = [
-        dict(w)
-        for w in conn.execute(
-            "SELECT * FROM review_windows WHERE video_id = ? ORDER BY start",
-            (int(video_id),),
-        )
-    ]
-    events_by_window: dict[int, list[dict]] = {}
-    for ev_row in conn.execute(
-        "SELECT * FROM window_events WHERE video_id = ? ORDER BY window_id, event_time_sec, id",
-        (int(video_id),),
-    ):
-        events_by_window.setdefault(int(ev_row["window_id"]), []).append(dict(ev_row))
+    if new_window_id is not None:
+        window = conn.execute(
+            "SELECT * FROM review_windows WHERE video_id=? AND id=?", (video_id, new_window_id)
+        ).fetchone()
+        # A new window can supersede legacy scenes or resolve an orphaned human edit.
+        reconcile = conn.execute(
+            """SELECT EXISTS(SELECT 1 FROM highlights WHERE video_id=? AND peak_moment_sec BETWEEN ? AND ?)
+                   OR EXISTS(SELECT 1 FROM review_assets WHERE video_id=? AND needs_match=1)
+                   OR EXISTS(SELECT 1 FROM review_edits WHERE key GLOB ?
+                             AND json_extract(payload,'$.anchor[1]') BETWEEN ? AND ?)""",
+            (video_id, window["start"], window["end"], video_id, f"{video_id}:*",
+             window["start"] - 1, window["end"] + 1),
+        ).fetchone()[0]
+        if reconcile:
+            new_window_id = None
 
-    legacy_rows = conn.execute(
-        "SELECT * FROM highlights WHERE video_id = ? ORDER BY start_sec, id",
-        (int(video_id),),
-    ).fetchall()
-    edits = []
-    for (payload,) in conn.execute("SELECT payload FROM review_edits"):
-        ed = json.loads(payload)
-        if int(ed.get("video_id", -1)) == int(video_id):
-            edits.append(ed)
+    if new_window_id is None:
+        windows = conn.execute("SELECT * FROM review_windows WHERE video_id=? ORDER BY start", (video_id,))
+        events = conn.execute(
+            "SELECT * FROM window_events WHERE video_id=? ORDER BY window_id, event_time_sec, id", (video_id,)
+        )
+        legacy_rows = conn.execute("SELECT * FROM highlights WHERE video_id=? ORDER BY start_sec, id", (video_id,))
+        edits = []
+        for (payload,) in conn.execute("SELECT payload FROM review_edits"):
+            edit = json.loads(payload)
+            if int(edit.get("video_id", -1)) == int(video_id):
+                edits.append(edit)
+    else:
+        windows = [window]
+        events = conn.execute(
+            "SELECT * FROM window_events WHERE window_id=? ORDER BY event_time_sec, id", (new_window_id,)
+        )
+        legacy_rows = []
+        edits = []
+
+    events_by_window: dict[int, list[dict]] = {}
+    for event in events:
+        events_by_window.setdefault(event["window_id"], []).append(dict(event))
 
     assets: dict[str, dict] = {}
     analyzed: list[tuple[float, float]] = []
@@ -760,12 +786,17 @@ def sync_video_assets_conn(conn, video_id: int, *, threshold: float = 5.5) -> in
         *,
         window_id: Optional[int],
         source_kind: str,
+        decision=None,
     ) -> None:
+        conflict = decision is not None and decision["action"] == "flagged_conflict"
         item = _build_asset_dict(
             v,
             "scene",
             rec,
-            recommended=bool(valid and rec.score >= threshold),
+            recommended=bool(valid and rec.score >= threshold and not conflict),
+            uncertain=conflict,
+            attribution_info=({"conflict": True, "rule_action": decision["action"],
+                               "rule_reason": decision["reason"]} if conflict else None),
             is_valid_scene=bool(valid),
             window_id=window_id,
             source_kind=source_kind,
@@ -790,16 +821,20 @@ def sync_video_assets_conn(conn, video_id: int, *, threshold: float = 5.5) -> in
                     )
 
     for w in windows:
-        raw = w.get("result")
+        raw = w["result"]
         if not raw:
             continue
         result = FineScanResult.model_validate_json(raw)
         analyzed.append((float(w["start"]), float(w["end"])))
         wid = int(w["id"])
-        for valid, rec in scene_records(Path(v["file_path"]), float(w["start"]), float(w["end"]), result):
-            add_scene(valid, rec, result.events is None, window_id=wid, source_kind="window")
+        decisions = {
+            d["index"]: d for d in json.loads(w["rule_result"] or "{}").get("highlight_decisions", [])
+        }
+        for index, valid, rec in _indexed_scene_records(Path(v["file_path"]), w["start"], w["end"], result):
+            add_scene(valid, rec, result.events is None, window_id=wid, source_kind="window",
+                      decision=decisions.get(index))
         persisted_events = events_by_window.get(wid)
-        if persisted_events or (w.get("rule_version") and result.events is not None):
+        if persisted_events or (w["rule_version"] and result.events is not None):
             for ev in persisted_events or []:
                 add_event(
                     build_kill_asset(
@@ -932,7 +967,11 @@ def sync_video_assets_conn(conn, video_id: int, *, threshold: float = 5.5) -> in
             }
         assets[e["key"]] = e
 
-    conn.execute("DELETE FROM review_assets WHERE video_id = ?", (int(video_id),))
+    if new_window_id is None:
+        conn.execute("DELETE FROM review_assets WHERE video_id = ?", (video_id,))
+    elif any(conn.execute("SELECT 1 FROM review_assets WHERE key=?", (key,)).fetchone() for key in assets):
+        # Overlapping detections must keep the same winner and edits as a full rebuild.
+        return sync_video_assets_conn(conn, video_id, threshold=threshold)
     for item in assets.values():
         upsert_review_asset_row(conn, item)
     return len(assets)
@@ -951,7 +990,8 @@ def migrate_review_assets_if_needed(
     v2_row = conn.execute(
         "SELECT value FROM schema_meta WHERE key = 'review_assets_v2'"
     ).fetchone()
-    if v2_row is not None and v2_row["value"] == "1":
+    v2_done = v2_row is not None and v2_row["value"] == "1"
+    if v2_done and conn.execute("SELECT 1 FROM schema_meta WHERE key='scene_conflict_v1'").fetchone():
         return False
 
     v1_row = conn.execute(
@@ -976,6 +1016,10 @@ def migrate_review_assets_if_needed(
             ]
         else:
             video_ids = []
+    elif v2_done:
+        video_ids = [r["video_id"] for r in conn.execute(
+            "SELECT DISTINCT video_id FROM review_windows WHERE rule_result LIKE '%flagged_conflict%'"
+        )]
     elif already_v1:
         # Backfill only videos backed by persisted windows or highlights so synthetic direct-seeded
         # review_assets without source windows are untouched.
@@ -1041,14 +1085,29 @@ def migrate_review_assets_if_needed(
         conn.execute(
             "DELETE FROM schema_meta WHERE key = 'review_assets_v2_failed_videos'"
         )
+        conn.execute("INSERT OR REPLACE INTO schema_meta VALUES ('scene_conflict_v1', '1')")
     return True
 
 
+def archive_scene_records(path: Path, window: dict, threshold: float):
+    result = FineScanResult.model_validate_json(window["result"])
+    decisions = json.loads(window["rule_result"] or "{}").get("highlight_decisions", [])
+    conflicts = {d["index"] for d in decisions if d["action"] == "flagged_conflict"}
+    for index, valid, record in _indexed_scene_records(path, window["start"], window["end"], result):
+        if valid and record.score >= threshold and index not in conflicts:
+            yield record
+
+
 def scene_records(path: Path, start: float, end: float, result: FineScanResult):
+    for _, valid, record in _indexed_scene_records(path, start, end, result):
+        yield valid, record
+
+
+def _indexed_scene_records(path: Path, start: float, end: float, result: FineScanResult):
     def absolute(timestamp):
         return round(min(end, start + parse_timestamp(timestamp)), 3)
 
-    for scene in result.highlights:
+    for index, scene in enumerate(result.highlights):
         a, b = sorted((absolute(scene.clip_start), absolute(scene.clip_end)))
         if b - a < 0.5:
             continue
@@ -1066,6 +1125,7 @@ def scene_records(path: Path, start: float, end: float, result: FineScanResult):
             for e in scene.kills
         ]
         yield (
+            index,
             scene.is_valid_highlight,
             HighlightRecord(
                 source_video=str(path),

@@ -1776,6 +1776,18 @@
       return true;
     }
 
+    async function refillAfterRemoval(index, autoplay) {
+      const lastPage = Math.max(1, Math.ceil((pageData.filtered - 1) / pageData.page_size));
+      const page = Math.min(pageData.page, lastPage);
+      await loadAssets(page);
+      const next = visible[Math.min(index, visible.length - 1)];
+      if (next) await select(next, autoplay);
+      else {
+        selected = null;
+        renderButtons();
+      }
+    }
+
     async function setStatus(value, advance) {
       const m = current();
       if (!m) return;
@@ -1790,34 +1802,15 @@
       }
       last = prev;
 
-      const stillMatches = assetMatchesCurrentFilter(updated);
-      let nextItem = null;
-      if (stillMatches) {
-        visible[idx] = updated;
-        nextItem = visible[idx + 1] || null;
-      } else {
-        visible.splice(idx, 1);
-        pageData.filtered = Math.max(0, pageData.filtered - 1);
-        nextItem = visible[idx] || visible[idx - 1] || null;
+      if (!assetMatchesCurrentFilter(updated)) {
+        await refillAfterRemoval(idx, advance);
+        return;
       }
-
+      applySingleAssetUpdate(updated);
       if (advance) {
-        if (nextItem) {
-          await select(nextItem, true);
-        } else if (pageData.has_more) {
-          await loadAssets(pageData.page + 1, { autoSelect: true });
-        } else {
-          if (!stillMatches) selected = null;
-          renderQueue();
-          renderButtons();
-          msg("已到队列末尾");
-        }
-      } else {
-        if (!stillMatches && nextItem) await select(nextItem, false);
-        else {
-          renderQueue();
-          renderButtons();
-        }
+        if (visible[idx + 1]) await select(visible[idx + 1], true);
+        else if (pageData.has_more) await loadAssets(pageData.page + 1, { autoSelect: true });
+        else msg("已到队列末尾");
       }
     }
 
@@ -1837,14 +1830,7 @@
         applySingleAssetUpdate(res.asset);
       } else {
         const idx = visible.findIndex((a) => a.key === res.asset.key);
-        if (idx >= 0) visible.splice(idx, 1);
-        pageData.filtered = Math.max(0, pageData.filtered - 1);
-        if (visible[idx] || visible[idx - 1]) await select(visible[idx] || visible[idx - 1], false);
-        else {
-          selected = null;
-          renderQueue();
-          renderButtons();
-        }
+        await refillAfterRemoval(idx, false);
       }
       msg("已确认归属");
     });

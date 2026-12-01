@@ -401,6 +401,16 @@ def test_event_discovery_vs_hud_attribution_persisted_and_surfaced_in_review(tmp
     assert k["before_frame_sec"] == pytest.approx(7.0)
     assert k["after_frame_sec"] == pytest.approx(12.5)
     assert "冲突" in k["rule_reason"]
+    library = ReviewLibrary(db)
+    scenes = library.query_assets(kind="scene", status_filter="uncertain")["items"]
+    assert len(scenes) == 1 and scenes[0]["conflict"]
+    assert db.query_highlights() == []
+    assert library.query_assets(status_filter="rec")["filtered"] == 0
+    assert library.change_detail("list", {"name": "before", "top": True})["list"]["items"] == []
+    confirmed = library.change_detail("edit", {"key": scenes[0]["key"], "confirm": True})["asset"]
+    assert confirmed["recommended"] and not confirmed["uncertain"]
+    assert library.query_assets(status_filter="rec")["filtered"] == 1
+    assert len(library.change_detail("list", {"name": "after", "top": True})["list"]["items"]) == 1
     # Large raw/rule blobs are kept out of lightweight /api/state windows payload
     assert "raw_result" not in catalog["windows"][0]
     assert "rule_result" not in catalog["windows"][0]

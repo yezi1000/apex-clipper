@@ -8,7 +8,7 @@ from typing import Any, Callable, Optional, Sequence
 from uuid import uuid4
 
 from .attribution import evaluate_fine_result
-from .materials import record_coarse_batch, save_analysis, scene_records, store_windows, windows_for
+from .materials import record_coarse_batch, save_analysis, archive_scene_records, store_windows, windows_for
 from .config import AppConfig
 from .database import HighlightDatabase
 from .ffmpeg_utils import (
@@ -325,6 +325,7 @@ def import_fine_results(
             rescan=force,
         )
 
+        imported_ranges = {}
         fine_records: list[HighlightRecord] = []
         for iv in v_entry.get("intervals", []):
             iv_start = float(iv.get("start_sec", 0.0))
@@ -347,9 +348,7 @@ def import_fine_results(
                 schema_version=FINE_SCHEMA_VERSION,
                 rule_version=evaluation.rule_version,
             )
-            for valid, record in scene_records(vp, iv_start, iv_end, evaluation.resolved_result):
-                if valid and record.score >= score_cutoff:
-                    fine_records.append(record)
+            imported_ranges[(round(iv_start, 3), round(iv_end, 3))] = None
 
         with db._connect() as conn:
             has_windows = conn.execute("SELECT 1 FROM coarse_runs WHERE video_id=?", (video_id,)).fetchone()
@@ -358,16 +357,14 @@ def import_fine_results(
             videos_processed += 1
             log(f"[部分完成] {vp.name}：本次分析已可在审片台使用，其余区间仍待精析。")
             continue
-        imported_ranges = {(round(float(iv.get("start_sec",0)),3), round(float(iv.get("end_sec",meta.duration_sec)),3))
-                           for iv in v_entry.get("intervals",[])}
-        batch_keys = {(r.start_sec,r.end_sec,r.peak_moment_sec) for r in fine_records}
-        for w in all_windows:
-            if (w["start"],w["end"]) in imported_ranges:
-                continue
-            for valid, record in scene_records(vp,w["start"],w["end"],FineScanResult.model_validate_json(w["result"])):
-                if valid and record.score >= score_cutoff:
-                    fine_records.append(record)
-        saved = [r for r in db.add_highlights(video_id, fine_records, replace=force)
+        by_range = {(w["start"], w["end"]): w for w in all_windows}
+        for bounds in imported_ranges:
+            fine_records.extend(archive_scene_records(vp, by_range[bounds], score_cutoff))
+        batch_keys = {(r.start_sec, r.end_sec, r.peak_moment_sec) for r in fine_records}
+        for bounds, window in by_range.items():
+            if bounds not in imported_ranges:
+                fine_records.extend(archive_scene_records(vp, window, score_cutoff))
+        saved = [r for r in db.add_highlights(video_id, fine_records, replace=force, preserve_on_empty_scan=not all_windows)
                  if (r.start_sec,r.end_sec,r.peak_moment_sec) in batch_keys]
         total_saved += len(saved)
         saved_ids.extend([r.id for r in saved if r.id is not None])
