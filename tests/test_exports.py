@@ -15,7 +15,7 @@ from apex_clipper.export_ffmpeg import archive_highlights, export_montage_mp4
 from apex_clipper.export_jianying import export_jianying_draft
 from apex_clipper.ffmpeg_utils import probe_video
 from apex_clipper.schemas import HighlightRecord
-from test_beat_sync import create_synthetic_bgm_wav
+from conftest import create_synthetic_bgm_wav
 
 
 def _make_hd_test_video(path: Path, duration_sec: float = 14.0) -> Path:
@@ -47,6 +47,7 @@ def _make_hd_test_video(path: Path, duration_sec: float = 14.0) -> Path:
     return path
 
 
+@pytest.mark.slow
 def test_archive_ffmpeg_montage_and_jianying_draft(tmp_path: Path) -> None:
     vod = _make_hd_test_video(tmp_path / "apex_hd.mp4", duration_sec=14.0)
     bgm = create_synthetic_bgm_wav(tmp_path / "bgm.wav", bpm=124.0, duration_sec=12.0)

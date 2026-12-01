@@ -1,10 +1,10 @@
 import json
 import subprocess
 from contextlib import contextmanager
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+from conftest import _FakeFilesAPI, _generate_test_video, read_review_js, require_node
 import pytest
 
 from apex_clipper.bad_cases import check_events_against_expected, export_bad_cases, prepare_replay_manifest
@@ -17,7 +17,6 @@ from apex_clipper.pricing import TokenUsage
 from apex_clipper.review import ReviewLibrary
 from apex_clipper.scanner import ApexMatchScanner
 from apex_clipper.schemas import FineScanResult
-from test_scanner_mock import _FakeFilesAPI, _generate_test_video
 
 
 def register(db, video, duration):
@@ -140,6 +139,7 @@ def test_processing_upload_is_counted_and_reused_until_invalid(tmp_path, monkeyp
     assert files.deleted == [f"files/fake_{i}" for i in range(count)]
 
 
+@pytest.mark.slow
 def test_forced_fine_retry_only_marks_target_pending(tmp_path):
     db = HighlightDatabase(tmp_path / "scan.db")
     video = _generate_test_video(tmp_path / "match.mp4", duration_sec=16)
@@ -185,8 +185,9 @@ def test_fresh_independent_windows_only_write_their_own_assets(tmp_path, monkeyp
 
 
 def test_rejecting_a_page_advances_to_the_first_asset_on_the_next_page():
-    html = (Path(__file__).parents[1] / "src/apex_clipper/review.html").read_text(encoding="utf-8")
-    handlers = html[html.index("function assetMatchesCurrentFilter"):html.index('click("star"')]
+    node_bin = require_node()
+    js_src = read_review_js()
+    handlers = js_src[js_src.index("function assetMatchesCurrentFilter"):js_src.index('click("star"')]
     script = handlers + """
     let rows = Array.from({length: 51}, (_, i) => ({key: i+1, status: "new"}));
     let pageData, visible, selected=1, last;
@@ -208,4 +209,4 @@ def test_rejecting_a_page_advances_to_the_first_asset_on_the_next_page():
       console.log(JSON.stringify([selected, pageData.filtered, visible.length]));
     })();
     """
-    assert json.loads(subprocess.check_output(["node", "-e", script], text=True)) == [51, 1, 1]
+    assert json.loads(subprocess.check_output([node_bin, "-e", script], text=True)) == [51, 1, 1]

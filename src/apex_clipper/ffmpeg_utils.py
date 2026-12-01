@@ -262,14 +262,83 @@ def _proxy_key(
     return hashlib.sha256(settings.encode()).hexdigest()[:20]
 
 
-def _render_proxy(cmd: list[str], destination: Path) -> None:
-    with tempfile.NamedTemporaryFile(dir=destination.parent, suffix=".mp4", delete=False) as tmp:
+def validate_video_clip(
+    video_path: str | Path,
+    *,
+    expected_duration_sec: Optional[float] = None,
+) -> tuple[bool, str]:
+    """Verify that a video clip exists, probes cleanly, demuxes without corruption, and has a reasonable duration."""
+    path = Path(video_path)
+    if not path.is_file():
+        return False, "文件不存在"
+    try:
+        if path.stat().st_size <= 0:
+            return False, "文件为空"
+    except OSError as exc:
+        return False, f"无法读取文件大小: {exc}"
+
+    try:
+        meta = probe_video(path)
+    except Exception as exc:
+        return False, f"FFprobe 读取失败: {exc}"
+
+    if meta.duration_sec <= 0:
+        return False, f"无效片长 ({meta.duration_sec:.2f}s)"
+
+    # Fast packet-level demux check catches truncated +faststart MP4s whose moov header still reports full duration.
+    demux_proc = subprocess.run(
+        ["ffmpeg", "-v", "error", "-xerror", "-i", str(path), "-c", "copy", "-f", "null", "-"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if demux_proc.returncode != 0 or (demux_proc.stderr or "").strip():
+        tail = (demux_proc.stderr or "").strip().splitlines()[-1:] or ["容器或码流损坏"]
+        return False, f"码流完整性校验失败: {tail[0]}"
+
+    if expected_duration_sec is not None and expected_duration_sec > 0:
+        min_dur = max(0.4, min(expected_duration_sec * 0.75, expected_duration_sec - 0.5))
+        max_dur = max(expected_duration_sec * 2.5, expected_duration_sec + 15.0)
+        if meta.duration_sec < min_dur:
+            return False, f"片长过短 ({meta.duration_sec:.2f}s < 预期最低 {min_dur:.2f}s)"
+        if meta.duration_sec > max_dur:
+            return False, f"片长异常过长 ({meta.duration_sec:.2f}s > 预期上限 {max_dur:.2f}s)"
+
+    return True, ""
+
+
+def _render_atomic(
+    cmd: list[str],
+    destination: Path,
+    *,
+    validate: bool = False,
+    expected_duration_sec: Optional[float] = None,
+) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        dir=destination.parent,
+        prefix=f".{destination.stem}.tmp_",
+        suffix=destination.suffix or ".mp4",
+        delete=False,
+    ) as tmp:
         staging = Path(tmp.name)
     try:
         _run_cmd([*cmd, str(staging)])
+        if validate:
+            ok, reason = validate_video_clip(
+                staging,
+                expected_duration_sec=expected_duration_sec,
+            )
+            if not ok:
+                raise RuntimeError(f"生成的视频片段校验失败 ({destination.name}): {reason}")
         staging.replace(destination)
     finally:
         staging.unlink(missing_ok=True)
+
+
+def _render_proxy(cmd: list[str], destination: Path) -> None:
+    _render_atomic(cmd, destination, validate=False)
 
 
 def make_coarse_chunks(
@@ -420,8 +489,10 @@ def cut_clip(
     lossless: bool = True,
     encoder: str = "auto",
     crf: int = 18,
+    *,
+    expected_duration_sec: Optional[float] = None,
 ) -> Path:
-    """Cut an archive clip from the original HD recording."""
+    """Cut an archive clip from the original HD recording atomically via a same-directory temp file."""
     ensure_ffmpeg_available()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     seg_dur = max(0.5, end_sec - start_sec)
@@ -444,7 +515,6 @@ def cut_clip(
             "make_zero",
             "-movflags",
             "+faststart",
-            str(output_path),
         ]
     else:
         enc = detect_best_encoder(encoder)
@@ -466,9 +536,13 @@ def cut_clip(
             "192k",
             "-movflags",
             "+faststart",
-            str(output_path),
         ]
-    _run_cmd(cmd)
+    _render_atomic(
+        cmd,
+        output_path,
+        validate=True,
+        expected_duration_sec=expected_duration_sec,
+    )
     return output_path
 
 

@@ -23,8 +23,8 @@ from .ffmpeg_utils import (
     probe_video,
 )
 from .gemini_client import GeminiVideoAnalyzer
+from .intervals import MergedInterval, merge_candidate_intervals
 from .prompts import FINE_SYSTEM_PROMPT, build_fine_user_prompt
-from .scanner import MergedInterval, merge_candidate_intervals
 from .schemas import FineScanResult
 
 

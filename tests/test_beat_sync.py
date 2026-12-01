@@ -2,48 +2,16 @@
 
 from __future__ import annotations
 
-import wave
 from pathlib import Path
 
-import numpy as np
+from conftest import create_synthetic_bgm_wav
+import pytest
 
 from apex_clipper.beat_sync import analyze_bgm, plan_timeline
 from apex_clipper.schemas import HighlightRecord
 
 
-def create_synthetic_bgm_wav(path: Path, *, bpm: float = 120.0, duration_sec: float = 16.0, sr: int = 22050) -> Path:
-    """Create a synthetic kick-drum WAV with a clear energy Drop at 4.0 seconds."""
-    n = int(round(duration_sec * sr))
-    t = np.arange(n, dtype=np.float32) / sr
-    y = np.zeros(n, dtype=np.float32)
-
-    period = 60.0 / bpm
-    beat_idx = 0
-    bt = 0.0
-    while bt < duration_sec - 0.15:
-        start_i = int(round(bt * sr))
-        kick_len = int(round(0.12 * sr))
-        end_i = min(n, start_i + kick_len)
-        kt = np.arange(end_i - start_i, dtype=np.float32) / sr
-
-        # Quiet intro before 4.0s, loud drop from 4.0s onward
-        amp = 0.20 if bt < 3.9 else (0.95 if beat_idx % 4 == 0 else 0.70)
-        freq = 130.0 * np.exp(-kt * 18.0) + 45.0
-        kick = amp * np.sin(2.0 * np.pi * freq * kt) * np.exp(-kt * 22.0)
-        y[start_i:end_i] += kick
-        bt += period
-        beat_idx += 1
-
-    y = np.clip(y, -0.98, 0.98)
-    pcm16 = (y * 32767.0).astype(np.int16)
-    with wave.open(str(path), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sr)
-        wf.writeframes(pcm16.tobytes())
-    return path
-
-
+@pytest.mark.slow
 def test_analyze_bgm_and_plan_timeline(tmp_path: Path) -> None:
     bgm = create_synthetic_bgm_wav(tmp_path / "beat_120.wav", bpm=120.0, duration_sec=16.0)
     grid = analyze_bgm(bgm)

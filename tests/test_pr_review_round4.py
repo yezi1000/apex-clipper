@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import shutil
 import subprocess
 from types import SimpleNamespace
 
+from conftest import (
+    _extract_js_function,
+    _FakeFilesAPI,
+    _generate_test_video,
+    read_review_js,
+    require_node,
+)
 import pytest
-from test_pr_review_round2 import _extract_js_function
-from test_scanner_mock import _FakeFilesAPI, _generate_test_video
 
 from apex_clipper.bad_cases import export_bad_cases
 from apex_clipper.config import AppConfig
@@ -18,9 +22,9 @@ from apex_clipper.database import HighlightDatabase
 from apex_clipper.ffmpeg_utils import compute_fast_file_hash, probe_video
 from apex_clipper.gemini_client import GeminiVideoAnalyzer
 from apex_clipper.hybrid_coarse import benchmark_local_hybrid_against_db
+from apex_clipper.intervals import MergedInterval
 from apex_clipper.materials import record_coarse_batch, save_analysis, store_windows
 from apex_clipper.review import ReviewLibrary
-from apex_clipper.scanner import MergedInterval
 from apex_clipper.schemas import FineScanResult
 
 
@@ -28,20 +32,18 @@ def test_r4_p1_late_save_a_response_cannot_hijack_b_draft_or_overwrite_a() -> No
     """Round-4 #1 [P1]: Full async sequence:
     Save A (in flight) -> switch to B & open B panel -> A's save response arrives late -> Save B.
     Must NOT overwrite A's annotation #77 with B's peak=40s; B must be saved as a brand-new annotation!"""
-    html = (Path(__file__).resolve().parents[1] / "src" / "apex_clipper" / "review.html").read_text(encoding="utf-8")
+    js_src = read_review_js()
 
     # Verify saveAnnotation uses draft tokens & reconcileAnnotationSaveResponse
-    save_fn = _extract_js_function(html, "saveAnnotation")
+    save_fn = _extract_js_function(js_src, "saveAnnotation")
     assert "reconcileAnnotationSaveResponse" in save_fn
     assert "draftToken" in save_fn
 
-    node_bin = shutil.which("node")
-    if not node_bin:
-        pytest.skip("Node.js not available")
+    node_bin = require_node()
 
-    make_fn = _extract_js_function(html, "makeAnnDraft")
-    build_fn = _extract_js_function(html, "buildAnnotationPayload")
-    reconcile_fn = _extract_js_function(html, "reconcileAnnotationSaveResponse")
+    make_fn = _extract_js_function(js_src, "makeAnnDraft")
+    build_fn = _extract_js_function(js_src, "buildAnnotationPayload")
+    reconcile_fn = _extract_js_function(js_src, "reconcileAnnotationSaveResponse")
 
     js = (
         "let annDraftSeq = 0;\n"
@@ -135,6 +137,7 @@ console.log(JSON.stringify({
     assert data["annotationIds"] == [77, 78]
 
 
+@pytest.mark.slow
 def test_r4_p2_run_fine_preserves_partial_measured_coarse_uploads(tmp_path: Path) -> None:
     """Round-4 #2 [P2]: With two 30s videos (video1 has 20 MiB measured coarse upload, video2 missing upload,
     both 0 fine windows), BOTH offline and --run-fine must report ~21.35 MiB (20 MiB measured + 1.35 MiB estimated),
@@ -250,6 +253,7 @@ def test_r4_p2_run_fine_preserves_partial_measured_coarse_uploads(tmp_path: Path
     assert rep_e2e["cloud"]["upload_breakdown"]["coarse_measured_mb"] == pytest.approx(20.0, abs=0.01)
 
 
+@pytest.mark.slow
 def test_r4_p2_retrying_one_window_upload_does_not_mark_second_pending_window_complete_after_hybrid_switch(
     tmp_path: Path,
 ) -> None:

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import subprocess
 import sqlite3
 
+from conftest import _FakeFilesAPI, _FakeInteractionsAPI, _generate_test_video
 import pytest
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,144 +14,7 @@ from apex_clipper.database import HighlightDatabase
 from apex_clipper.ffmpeg_utils import cut_fine_proxy, probe_video
 from apex_clipper.gemini_client import GeminiVideoAnalyzer
 from apex_clipper.scanner import ApexMatchScanner, merge_candidate_intervals
-from apex_clipper.schemas import (
-    CoarseCandidate,
-    CoarseScanResult,
-    FineHighlight,
-    FineKillEvent,
-    FineScanResult,
-    parse_timestamp,
-)
-
-
-def _generate_test_video(path: Path, duration_sec: float = 16.0) -> Path:
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-v",
-        "error",
-        "-f",
-        "lavfi",
-        "-i",
-        f"testsrc2=size=640x360:rate=30:duration={duration_sec}",
-        "-f",
-        "lavfi",
-        "-i",
-        f"sine=frequency=440:sample_rate=44100:duration={duration_sec}",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
-        "-shortest",
-        str(path),
-    ]
-    subprocess.run(cmd, check=True)
-    return path
-
-
-class _FakeFilesAPI:
-    def __init__(self) -> None:
-        self.uploaded: list[str] = []
-        self.deleted: list[str] = []
-
-    def upload(self, *, file: str):
-        name = f"files/fake_{len(self.uploaded)}"
-        self.uploaded.append(file)
-        return SimpleNamespace(
-            name=name,
-            uri=f"https://generativelanguage.googleapis.com/v1/{name}",
-            mime_type="video/mp4",
-            state=SimpleNamespace(name="ACTIVE"),
-        )
-
-    def get(self, *, name: str):
-        return SimpleNamespace(
-            name=name,
-            uri=f"https://generativelanguage.googleapis.com/v1/{name}",
-            mime_type="video/mp4",
-            state=SimpleNamespace(name="ACTIVE"),
-        )
-
-    def delete(self, *, name: str):
-        self.deleted.append(name)
-
-
-class _FakeInteractionsAPI:
-    def __init__(self) -> None:
-        self.calls: list[dict] = []
-
-    def create(self, **kwargs):
-        self.calls.append(kwargs)
-        if len(self.calls) == 1:
-            payload = CoarseScanResult(
-                is_gameplay=True,
-                candidates=[
-                    CoarseCandidate(
-                        start_time="00:04",
-                        end_time="00:11",
-                        estimated_knocks=3,
-                        priority="high",
-                        brief="R-99一梭子灭队",
-                    )
-                ],
-            )
-        else:
-            payload = FineScanResult(
-                highlights=[
-                    FineHighlight(
-                        is_valid_highlight=True,
-                        clip_start="00:01.5",
-                        clip_end="00:10.0",
-                        peak_moment="00:07.8",
-                        score=9.3,
-                        category="灭队_残局",
-                        knock_count=3,
-                        headshot_count=2,
-                        is_squad_wipe=True,
-                        is_clutch=True,
-                        is_shield_swap=True,
-                        has_movement_tech=False,
-                        legend="地平线",
-                        weapons=["R-99", "和平捍卫者"],
-                        tags=["1v3", "灭队", "换甲"],
-                        hook_caption="地平线丝血换甲灭队",
-                        reason="电梯拉高一梭子击倒两人后换甲收尾灭队",
-                        kills=[
-                            FineKillEvent(time="00:04.2", event_type="knock", is_one_clip=True, weapon="R-99", note="一梭子倒地"),
-                            FineKillEvent(time="00:07.8", event_type="squad_wipe", is_headshot=True, weapon="和平捍卫者", note="贴脸满喷灭队"),
-                        ],
-                    )
-                ]
-            )
-        usage = (
-            SimpleNamespace(
-                total_input_tokens=100_000,
-                total_cached_tokens=0,
-                total_tool_use_tokens=0,
-                total_output_tokens=1_000,
-                total_thought_tokens=1_000,
-                total_tokens=102_000,
-            )
-            if len(self.calls) == 1
-            else SimpleNamespace(
-                total_input_tokens=50_000,
-                total_cached_tokens=0,
-                total_tool_use_tokens=0,
-                total_output_tokens=1_500,
-                total_thought_tokens=2_500,
-                total_tokens=54_000,
-            )
-        )
-        return SimpleNamespace(
-            id=f"int_{len(self.calls)}",
-            status="completed",
-            output_text=payload.model_dump_json(),
-            usage=usage,
-        )
+from apex_clipper.schemas import parse_timestamp
 
 
 def test_parse_timestamp() -> None:
@@ -182,6 +45,7 @@ def test_merge_and_split_candidate_intervals() -> None:
     assert len(merged) >= 3
 
 
+@pytest.mark.slow
 def test_two_pass_scanner_end_to_end(tmp_path: Path) -> None:
     vod = _generate_test_video(tmp_path / "apex_match.mp4", duration_sec=16.0)
     cfg = AppConfig(base_dir=tmp_path)
@@ -231,6 +95,7 @@ def test_two_pass_scanner_end_to_end(tmp_path: Path) -> None:
     assert rows[0].kills[1].time_sec == 9.8  # interval start 2.0 + 7.8
 
 
+@pytest.mark.slow
 def test_failed_rescan_retries_and_bills_invalid_responses(tmp_path, monkeypatch):
     vod = _generate_test_video(tmp_path / "match.mp4")
     cfg = AppConfig(base_dir=tmp_path)
@@ -254,6 +119,7 @@ def test_failed_rescan_retries_and_bills_invalid_responses(tmp_path, monkeypatch
     assert scanner.scan_video(vod).skipped
 
 
+@pytest.mark.slow
 def test_fine_proxy_cache_uses_requested_fps(tmp_path):
     source = _generate_test_video(tmp_path / "match.mp4", duration_sec=3)
     options = dict(video_path=source, meta=probe_video(source), start_sec=0, end_sec=3,
@@ -264,6 +130,7 @@ def test_fine_proxy_cache_uses_requested_fps(tmp_path):
     assert cut_fine_proxy(**options, target_fps=3) == low
 
 
+@pytest.mark.slow
 def test_first_scan_failure_then_completed_empty_scan(tmp_path):
     vod = _generate_test_video(tmp_path / "match.mp4", duration_sec=2)
     cfg = AppConfig(base_dir=tmp_path)

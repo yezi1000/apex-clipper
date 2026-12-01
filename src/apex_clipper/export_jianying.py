@@ -9,7 +9,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
-import pyJianYingDraft as draft
 from pyJianYingDraft import (
     AudioMaterial,
     AudioSegment,
