@@ -545,9 +545,12 @@ def check_events_against_expected(
     is_no_kill_confirm = case_type == "confirm_correct" and exp_attr == "player" and exp_ev == "none"
     if exp_attr == "none" or case_type == "false_positive" or (exp_ev == "none" and not is_no_kill_confirm):
         if nearby:
+            uncertain_remaining = any(ev.get("attribution") == "uncertain" for ev in nearby)
             return {
                 "passed": False,
                 "matched_event": closest,
+                "uncertain_remaining": uncertain_remaining,
+                "awaiting_manual": uncertain_remaining,
                 "detail": (
                     f"误报事件仍存在（归属={closest.get('attribution')}，"
                     f"事件={closest.get('event_type')}），审片队列仍会展示该假候选"
@@ -586,6 +589,7 @@ def check_events_against_expected(
             return {
                 "passed": None,
                 "manual_review": True,
+                "awaiting_manual": True,
                 "matched_event": closest,
                 "detail": "缺少高光片段信息，需人工复核",
             }
@@ -601,6 +605,7 @@ def check_events_against_expected(
             return {
                 "passed": None,
                 "manual_review": True,
+                "awaiting_manual": True,
                 "matched_event": closest,
                 "detail": "未填写期望武器，需人工复核",
             }
@@ -667,6 +672,7 @@ def check_events_against_expected(
     return {
         "passed": None,
         "manual_review": True,
+        "awaiting_manual": True,
         "matched_event": closest,
         "detail": "无明确自动判定约束，需人工复核",
     }
@@ -858,6 +864,8 @@ def replay_bad_cases_rules(
                     "new_rule_version": new_eval.rule_version,
                     "new_detail": new_check["detail"],
                     "new_matched_event": new_check.get("matched_event"),
+                    "uncertain_remaining": bool(new_check.get("uncertain_remaining")),
+                    "awaiting_manual": True,
                 }
             )
             continue
@@ -877,6 +885,8 @@ def replay_bad_cases_rules(
                 "new_rule_version": new_eval.rule_version,
                 "new_detail": new_check["detail"],
                 "new_matched_event": new_check.get("matched_event"),
+                "uncertain_remaining": bool(new_check.get("uncertain_remaining")),
+                "awaiting_manual": bool(new_check.get("awaiting_manual")),
             }
         )
 
@@ -1082,6 +1092,8 @@ def replay_bad_cases_windows(
                     "new_rule_version": new_eval.rule_version,
                     "new_detail": new_check["detail"],
                     "new_matched_event": new_check.get("matched_event"),
+                    "uncertain_remaining": bool(new_check.get("uncertain_remaining")),
+                    "awaiting_manual": True,
                 }
             )
             continue
@@ -1104,6 +1116,8 @@ def replay_bad_cases_windows(
                 "new_rule_version": new_eval.rule_version,
                 "new_detail": new_check["detail"],
                 "new_matched_event": new_check.get("matched_event"),
+                "uncertain_remaining": bool(new_check.get("uncertain_remaining")),
+                "awaiting_manual": bool(new_check.get("awaiting_manual")),
             }
         )
 

@@ -82,7 +82,7 @@ def _detect_beats_scipy(samples: np.ndarray, sr: int) -> tuple[float, list[float
     min_dist = max(1, int(round(beat_period_frames * 0.65)))
     prom = max(0.35, float(np.percentile(onset_env, 75)) * 0.45)
 
-    peaks, props = signal.find_peaks(onset_env, distance=min_dist, prominence=prom)
+    peaks, _ = signal.find_peaks(onset_env, distance=min_dist, prominence=prom)
     if len(peaks) < 3:
         # Fallback uniform grid if track is ambient/low-percussion
         step = 60.0 / bpm

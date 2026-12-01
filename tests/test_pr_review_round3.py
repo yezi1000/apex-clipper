@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import shutil
 import subprocess
 from types import SimpleNamespace
 
+from conftest import (
+    _extract_js_function,
+    _FakeFilesAPI,
+    _generate_test_video,
+    _make_hybrid_signal_video,
+    read_review_js,
+    require_node,
+)
 import pytest
-from test_pr_review_fixes import _make_hybrid_signal_video
-from test_pr_review_round2 import _extract_js_function
-from test_scanner_mock import _FakeFilesAPI, _generate_test_video
 from typer.testing import CliRunner
 
 from apex_clipper.bad_cases import (
@@ -25,33 +29,31 @@ from apex_clipper.database import HighlightDatabase
 from apex_clipper.ffmpeg_utils import compute_fast_file_hash, probe_video
 from apex_clipper.gemini_client import GeminiVideoAnalyzer
 from apex_clipper.hybrid_coarse import benchmark_local_hybrid_against_db
+from apex_clipper.intervals import MergedInterval
 from apex_clipper.materials import record_coarse_batch, store_windows
 from apex_clipper.review import ReviewLibrary
-from apex_clipper.scanner import MergedInterval
 from apex_clipper.schemas import FineScanResult
 
 
 def test_r3_p1_annotation_draft_bound_to_opened_asset_and_closes_on_candidate_switch() -> None:
     """Round-3 #1 [P1]: Opening annotatePanel on candidate A and switching to candidate B must close
     the panel and NEVER save candidate A's form values under candidate B's asset_key."""
-    html = (Path(__file__).resolve().parents[1] / "src" / "apex_clipper" / "review.html").read_text(encoding="utf-8")
+    js_src = read_review_js()
 
     # 1) saveAnnotation must NOT read live current(); it must bind via annDraft + buildAnnotationPayload
-    save_fn = _extract_js_function(html, "saveAnnotation")
+    save_fn = _extract_js_function(js_src, "saveAnnotation")
     assert "current()" not in save_fn
     assert "annDraft" in save_fn
     assert "buildAnnotationPayload" in save_fn
 
     # 2) select(m) must close annotatePanel when switching away from the draft's video/asset
-    select_fn = _extract_js_function(html, "select")
+    select_fn = _extract_js_function(js_src, "select")
     assert "closeAnnotatePanel()" in select_fn
     assert "annDraft.assetKey !== m.key" in select_fn
 
     # 3) Execute real buildAnnotationPayload in Node.js to confirm draft A stays bound to asset A
-    node_bin = shutil.which("node")
-    if not node_bin:
-        pytest.skip("Node.js not available")
-    build_fn = _extract_js_function(html, "buildAnnotationPayload")
+    node_bin = require_node()
+    build_fn = _extract_js_function(js_src, "buildAnnotationPayload")
     js = (
         build_fn
         + """
@@ -80,6 +82,7 @@ console.log(JSON.stringify(payload));
     assert payload["expected_weapon"] == "CAR"
 
 
+@pytest.mark.slow
 def test_r3_p1_unscanned_video_and_legacy_untagged_windows_excluded_from_default_recommendation(
     tmp_path: Path,
 ) -> None:
@@ -161,6 +164,7 @@ def test_r3_p1_unscanned_video_and_legacy_untagged_windows_excluded_from_default
     assert rep_valid["cloud"]["candidate_windows"] == 0
 
 
+@pytest.mark.slow
 def test_r3_p2_coarse_only_upload_reports_stage_breakdown_not_full_measured(tmp_path: Path) -> None:
     """Round-3 #3 [P2]: A batch with a 15s pending fine window and only 1 MiB coarse upload must NOT
     label cloud total as '1.0 MiB measured'; it must separate coarse measured, fine measured, and pending fine estimated."""
@@ -235,6 +239,7 @@ def test_r3_p2_coarse_only_upload_reports_stage_breakdown_not_full_measured(tmp_
     assert "待精析估算上传" in res.output
 
 
+@pytest.mark.slow
 def test_r3_p2_tail_missed_kill_clip_reuses_actual_cut_bounds_in_bridge_and_api_replay(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -324,6 +329,7 @@ def test_r3_p2_tail_missed_kill_clip_reuses_actual_cut_bounds_in_bridge_and_api_
     assert manifest_fallback["tasks"][0]["end_sec"] <= 30.5
 
 
+@pytest.mark.slow
 def test_r3_p2_legacy_bundle_without_clip_hash_prefers_verified_source_or_skips_unverifiable(
     tmp_path: Path, monkeypatch
 ) -> None:

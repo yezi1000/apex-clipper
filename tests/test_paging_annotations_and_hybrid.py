@@ -5,21 +5,18 @@ and TODO #2.2 (hybrid coarse proposer & cloud-vs-hybrid A/B evaluation harness).
 from __future__ import annotations
 
 import json
-import sqlite3
-import subprocess
 import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.request import Request, urlopen
 
+from conftest import _FakeFilesAPI, _generate_test_video, _make_hybrid_signal_video
 import pytest
-from test_scanner_mock import _FakeFilesAPI, _generate_test_video
 from typer.testing import CliRunner
 
 from apex_clipper.attribution import AttributionEvaluation, evaluate_fine_result
 from apex_clipper.bad_cases import (
-    diagnose_case_stage,
     export_bad_cases,
     prepare_replay_manifest,
     replay_bad_cases_rules,
@@ -39,7 +36,7 @@ from apex_clipper.materials import upsert_review_asset_row
 from apex_clipper.review import ReviewLibrary
 from apex_clipper.review_server import make_server
 from apex_clipper.scanner import ApexMatchScanner
-from apex_clipper.schemas import FineHighlight, FineKillEvent, FineScanResult, HudCheck, ObservedKill
+from apex_clipper.schemas import FineScanResult, HudCheck, ObservedKill
 
 
 def _http_get_json(url: str) -> tuple[dict, int]:
@@ -218,6 +215,7 @@ def test_review_desk_100_videos_2000_assets_paging_and_incremental_updates(tmp_p
     assert [it["key"] for it in reloaded_list["items"]] == [a2["key"], a1["key"]]
 
 
+@pytest.mark.slow
 def test_in_player_annotations_zero_candidate_missed_and_replay(tmp_path: Path, monkeypatch) -> None:
     """TODO #4 acceptance:
     1) Change a misattributed player kill -> teammate_kill in review HTTP API;
@@ -498,38 +496,12 @@ def test_in_player_annotations_zero_candidate_missed_and_replay(tmp_path: Path, 
     assert cli_res.exit_code == 0, cli_res.output
 
 
+@pytest.mark.slow
 def test_hybrid_coarse_proposer_and_ab_eval_harness(tmp_path: Path) -> None:
     """TODO #2.2: verify hybrid local proposer (low-res visual + high-res HUD ROI + audio union)
     and A/B comparison across quiet_single_kill, finish, teammate_steal, and no_kill_movement."""
     # Create a 15s test clip with a bright HUD flash & audio spike around t=7s..8s
-    vod = tmp_path / "hybrid_signal.mp4"
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-v",
-        "error",
-        "-f",
-        "lavfi",
-        "-i",
-        "color=c=black:s=640x360:r=15:d=15,"
-        "drawbox=x=520:y=8:w=110:h=34:color=white:t=fill:enable='between(t,7,8.5)',"
-        "drawbox=x=200:y=100:w=240:h=160:color=red:t=fill:enable='between(t,7,8.5)'",
-        "-f",
-        "lavfi",
-        "-i",
-        "aevalsrc=exprs='if(between(t,7,8.5),0.8*sin(2*PI*1800*t),0.01*sin(2*PI*200*t))':s=16000:d=15",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
-        "-shortest",
-        str(vod),
-    ]
-    subprocess.run(cmd, check=True)
+    vod = _make_hybrid_signal_video(tmp_path / "hybrid_signal.mp4")
 
     proposal = propose_hybrid_candidates(vod, pad_before=2.0, pad_after=2.0, merge_gap=5.0)
     assert len(proposal.audio_candidates) >= 1

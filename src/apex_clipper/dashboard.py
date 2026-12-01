@@ -1,4 +1,12 @@
-"""Generates an interactive dark-mode local HTML dashboard for the Apex highlight library."""
+"""Generates a standalone read-only offline HTML snapshot dashboard (output/index.html).
+
+Positioning vs ``review_server.py`` (``apex-clipper review``):
+- ``dashboard.py`` renders a single static HTML snapshot for zero-server offline
+  browsing, archiving previews, and copy-paste export commands.
+- ``review_server.py`` + ``review.html``/``review.js`` is the primary interactive
+  SQLite review desk for curation, attribution confirmation, bad-case annotation,
+  and cut-list editing.
+"""
 
 from __future__ import annotations
 

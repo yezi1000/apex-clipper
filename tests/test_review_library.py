@@ -4,7 +4,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import pytest
-from test_scanner_mock import _generate_test_video
+from conftest import _FakeFilesAPI, _FakeInteractionsAPI, _generate_test_video
 from typer.testing import CliRunner
 
 from apex_clipper.bridge import import_fine_results
@@ -49,6 +49,7 @@ def import_video(tmp, db, cfg, video, peak=2):
     assert import_fine_results(path, cfg, db, min_score=10)["highlights_saved"] == 0
 
 
+@pytest.mark.slow
 def test_review_export_across_sources_and_rescan(tmp_path):
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
@@ -127,6 +128,7 @@ def test_review_export_across_sources_and_rescan(tmp_path):
         lib.export_records(project)
 
 
+@pytest.mark.slow
 def test_local_review_http(tmp_path):
     cfg = AppConfig(base_dir=tmp_path)
     db = HighlightDatabase(tmp_path / "test.db")
@@ -154,10 +156,9 @@ def test_local_review_http(tmp_path):
             t.join()
 
 
+@pytest.mark.slow
 def test_separate_scanning_stages(tmp_path):
     from types import SimpleNamespace
-
-    from test_scanner_mock import _FakeFilesAPI, _FakeInteractionsAPI
 
     from apex_clipper.gemini_client import GeminiVideoAnalyzer
     from apex_clipper.scanner import ApexMatchScanner
@@ -183,6 +184,7 @@ def test_separate_scanning_stages(tmp_path):
     assert scanner.scan_video(source).skipped
 
 
+@pytest.mark.slow
 def test_ambiguous_rescan_keeps_original_edit_and_snapshot(tmp_path):
     cfg = AppConfig(base_dir=tmp_path)
     db = HighlightDatabase(tmp_path / "review.db")

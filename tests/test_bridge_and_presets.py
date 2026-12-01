@@ -76,6 +76,7 @@ def test_presets_and_flex_pricing() -> None:
     assert abs(flex.cost_usd - 1.5) < 1e-5
 
 
+@pytest.mark.slow
 def test_flex_service_tier_passed_to_interactions_api(tmp_path: Path) -> None:
     vod = _make_video(tmp_path / "mini.mp4", duration_sec=4.0)
     cfg = AppConfig(base_dir=tmp_path)
@@ -120,6 +121,7 @@ def test_flex_service_tier_passed_to_interactions_api(tmp_path: Path) -> None:
     assert usage.service_tier == "flex"
 
 
+@pytest.mark.slow
 def test_zero_api_antigravity_bridge_roundtrip(tmp_path: Path) -> None:
     vod = _make_video(tmp_path / "apex_zero_api.mp4", duration_sec=14.0)
     cfg = AppConfig(base_dir=tmp_path)

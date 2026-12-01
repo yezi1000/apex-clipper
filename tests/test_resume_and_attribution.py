@@ -9,10 +9,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from test_scanner_mock import _FakeFilesAPI, _generate_test_video
+from conftest import _FakeFilesAPI, _generate_test_video
 from typer.testing import CliRunner
 
-from apex_clipper.attribution import HUD_RULE_VERSION, evaluate_fine_result
+from apex_clipper.attribution import HUD_RULE_VERSION
 from apex_clipper.bridge import import_fine_results
 from apex_clipper.cli import app
 from apex_clipper.config import AppConfig
@@ -98,6 +98,7 @@ def _sample_fine() -> str:
     ).model_dump_json()
 
 
+@pytest.mark.slow
 def test_coarse_resume_skips_completed_chunks_after_last_chunk_failure(tmp_path: Path, monkeypatch) -> None:
     """Acceptance #1: when the last coarse chunk fails and restarts, prior chunks are neither re-uploaded nor re-inferred."""
     # 72s video with 40s chunks and 10s overlap -> 3 chunks: [0,40], [30,70], [60,72]
@@ -167,6 +168,7 @@ def test_coarse_resume_skips_completed_chunks_after_last_chunk_failure(tmp_path:
     assert stats["usage"]["api_calls"] == 3  # 2 successful chunks from Run 1 + 1 from Run 2
 
 
+@pytest.mark.slow
 def test_retry_reuses_valid_upload_uri_on_malformed_response_and_bills_both(tmp_path: Path, monkeypatch) -> None:
     """Acceptance #2: upload succeeds, first response is malformed JSON, retry succeeds -> 1 upload, both usages logged."""
     vod = _generate_test_video(tmp_path / "malformed.mp4", duration_sec=10.0)
@@ -217,6 +219,7 @@ def test_retry_reuses_valid_upload_uri_on_malformed_response_and_bills_both(tmp_
     assert summary.output_tokens == 333
 
 
+@pytest.mark.slow
 def test_retry_reuploads_only_when_remote_file_expired(tmp_path: Path, monkeypatch) -> None:
     """When inference fails because remote file URI expired (404), analyzer re-uploads and logs duplicate upload."""
     vod = _generate_test_video(tmp_path / "expired.mp4", duration_sec=8.0)
@@ -252,6 +255,7 @@ def test_retry_reuploads_only_when_remote_file_expired(tmp_path: Path, monkeypat
     assert reasons == [(0, "initial"), (1, "remote_expired_reupload")]
 
 
+@pytest.mark.slow
 def test_coarse_chunk_cache_validates_proxy_model_prompt_and_schema(tmp_path: Path, monkeypatch) -> None:
     """Changing proxy fps, model, prompt, or schema version must invalidate chunk reuse."""
     vod = _generate_test_video(tmp_path / "sig_check.mp4", duration_sec=8.0)
@@ -304,6 +308,7 @@ def test_coarse_chunk_cache_validates_proxy_model_prompt_and_schema(tmp_path: Pa
     assert s6.reused_chunks == 0 and len(calls) == 5
 
 
+@pytest.mark.slow
 def test_event_discovery_vs_hud_attribution_persisted_and_surfaced_in_review(tmp_path: Path) -> None:
     """TODO #2.1 & Step 0: raw output preserved untouched; HUD conflict retains event in uncertain queue with frame pointers."""
     vod = _generate_test_video(tmp_path / "conflict.mp4", duration_sec=20.0)
@@ -416,6 +421,7 @@ def test_event_discovery_vs_hud_attribution_persisted_and_surfaced_in_review(tmp
     assert "rule_result" not in catalog["windows"][0]
 
 
+@pytest.mark.slow
 def test_legacy_review_windows_migration_and_cli_stats_transfer_output(tmp_path: Path) -> None:
     """Upgrading an existing review_windows DB adds new columns cleanly and CLI stats shows transfer separately."""
     db_path = tmp_path / "legacy_review.db"

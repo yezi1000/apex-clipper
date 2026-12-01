@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import subprocess
 from types import SimpleNamespace
 
+from conftest import _FakeFilesAPI, _generate_test_video, _make_hybrid_signal_video, read_review_js
 import pytest
-from test_scanner_mock import _FakeFilesAPI, _generate_test_video
 
 from apex_clipper.bad_cases import (
     check_events_against_expected,
@@ -23,44 +22,13 @@ from apex_clipper.database import HighlightDatabase
 from apex_clipper.ffmpeg_utils import compute_fast_file_hash, probe_video
 from apex_clipper.gemini_client import GeminiVideoAnalyzer
 from apex_clipper.hybrid_coarse import benchmark_local_hybrid_against_db
+from apex_clipper.intervals import MergedInterval
 from apex_clipper.materials import record_coarse_batch, save_analysis, store_windows
 from apex_clipper.review import ReviewLibrary
-from apex_clipper.scanner import MergedInterval
 from apex_clipper.schemas import FineScanResult, HudCheck, ObservedKill
 
 
-def _make_hybrid_signal_video(path: Path) -> Path:
-    """15s synthetic video with a bright top-right HUD flash + visual burst + audio spike at t=7..8.5s."""
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-v",
-        "error",
-        "-f",
-        "lavfi",
-        "-i",
-        "color=c=black:s=640x360:r=15:d=15,"
-        "drawbox=x=520:y=8:w=110:h=34:color=white:t=fill:enable='between(t,7,8.5)',"
-        "drawbox=x=200:y=100:w=240:h=160:color=red:t=fill:enable='between(t,7,8.5)'",
-        "-f",
-        "lavfi",
-        "-i",
-        "aevalsrc=exprs='if(between(t,7,8.5),0.8*sin(2*PI*1800*t),0.01*sin(2*PI*200*t))':s=16000:d=15",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
-        "-shortest",
-        str(path),
-    ]
-    subprocess.run(cmd, check=True)
-    return path
-
-
+@pytest.mark.slow
 def test_p1_replay_does_not_leak_human_note_to_model(tmp_path: Path, monkeypatch) -> None:
     """Review #1 [P1]: replay prompts must use original coarse hint (or empty), NEVER human_expected.note."""
     cfg = AppConfig(base_dir=tmp_path)
@@ -159,6 +127,7 @@ def test_p1_replay_does_not_leak_human_note_to_model(tmp_path: Path, monkeypatch
     assert any("桥头高架交火" in p for p in prompts_seen)
 
 
+@pytest.mark.slow
 def test_p1_export_and_replay_reject_overwritten_source_video_hash(tmp_path: Path, monkeypatch) -> None:
     """Review #2 [P1]: overwritten same-path recording with mismatched hash must NEVER be cut or uploaded."""
     cfg = AppConfig(base_dir=tmp_path)
@@ -220,6 +189,7 @@ def test_p1_export_and_replay_reject_overwritten_source_video_hash(tmp_path: Pat
     assert report["results"][0]["missing_source"] is True
 
 
+@pytest.mark.slow
 def test_p1_kill_asset_preserves_event_type_and_confirm_ui_inherits_it(tmp_path: Path) -> None:
     """Review #3 [P1]: kill assets expose actual event_type (e.g. elimination) and review.html inherits it on confirm."""
     cfg = AppConfig(base_dir=tmp_path)
@@ -269,11 +239,11 @@ def test_p1_kill_asset_preserves_event_type_and_confirm_ui_inherits_it(tmp_path:
     assert item["event_type"] == "elimination"
     assert item["uncertain"] is False
 
-    # Confirm review.html inherits spec.attr & spec.eventType instead of hardcoding ("confirm_correct", "player", "knock")
-    html = (Path(__file__).resolve().parents[1] / "src" / "apex_clipper" / "review.html").read_text(encoding="utf-8")
-    assert 'quickSaveAnnotation("confirm_correct", "player", "knock", false)' not in html
-    assert "inferCandidateModelSpec" in html
-    assert "spec.multi" in html
+    # Confirm review.js inherits spec.attr & spec.eventType instead of hardcoding ("confirm_correct", "player", "knock")
+    js = read_review_js()
+    assert 'quickSaveAnnotation("confirm_correct", "player", "knock", false)' not in js
+    assert "inferCandidateModelSpec" in js
+    assert "spec.multi" in js
 
 
 def test_p2_weapon_matching_rejects_empty_and_supports_aliases() -> None:
@@ -360,6 +330,7 @@ def test_p2_false_positive_fails_when_uncertain_event_remains() -> None:
     )
 
 
+@pytest.mark.slow
 def test_p2_hybrid_eval_measures_new_recall_and_scopes_upload_traffic(tmp_path: Path, monkeypatch) -> None:
     """Review #6 & #7 [P2]:
     - Unrelated videos' scan_uploads MUST NOT pollute benchmark cloud upload traffic;

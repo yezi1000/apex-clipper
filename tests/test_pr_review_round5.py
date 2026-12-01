@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from test_scanner_mock import _FakeFilesAPI, _generate_test_video
+from conftest import _FakeFilesAPI, _generate_test_video
 
 from apex_clipper.attribution import evaluate_fine_result
 from apex_clipper.bad_cases import (
@@ -22,7 +22,6 @@ from apex_clipper.config import AppConfig
 from apex_clipper.database import HighlightDatabase
 from apex_clipper.ffmpeg_utils import compute_fast_file_hash, probe_video
 from apex_clipper.gemini_client import GeminiVideoAnalyzer
-from apex_clipper.materials import save_analysis
 from apex_clipper.review import ReviewLibrary
 from apex_clipper.scanner import ApexMatchScanner
 from apex_clipper.schemas import (
@@ -46,6 +45,7 @@ def _usage(inp: int, out: int = 100, thought: int = 50) -> SimpleNamespace:
     )
 
 
+@pytest.mark.slow
 def test_t1_migration_isolates_corrupted_video_and_records_failure_warning(tmp_path: Path) -> None:
     """T1: one corrupted video must NOT block opening HighlightDatabase; healthy videos migrate cleanly."""
     db_path = tmp_path / "corrupt_migration.db"
@@ -113,6 +113,7 @@ def test_t1_migration_isolates_corrupted_video_and_records_failure_warning(tmp_p
     assert len(failed_list) == 1 and failed_list[0]["video_id"] == 2
 
 
+@pytest.mark.slow
 def test_t2_export_writes_video_duration_and_rules_replay_clamps_window(tmp_path: Path) -> None:
     """T2: export_bad_cases persists video_duration_sec and _case_replay_window / rules replay clamps to it."""
     db = HighlightDatabase(tmp_path / "clamp.db")
@@ -267,6 +268,7 @@ def test_t3_highlights_prevent_false_pass_wrong_timing_and_manual_review() -> No
     assert len(rep_m["manual_review_cases"]) == 1
 
 
+@pytest.mark.slow
 def test_t4_agentic_background_failure_still_records_invalid_usage(tmp_path: Path, monkeypatch) -> None:
     """T4: failed background/agentic interaction must still invoke on_invalid_usage with its billed TokenUsage."""
     vod = _generate_test_video(tmp_path / "agentic_fail.mp4", duration_sec=6.0)
@@ -299,6 +301,7 @@ def test_t4_agentic_background_failure_still_records_invalid_usage(tmp_path: Pat
     assert recorded_invalid == [12_345]
 
 
+@pytest.mark.slow
 def test_t6_upload_wait_failure_deletes_remote_file(tmp_path: Path, monkeypatch) -> None:
     """T6: if _upload_and_wait fails during processing/polling (FAILED or error), the remote file must be deleted."""
     vod = _generate_test_video(tmp_path / "upload_fail.mp4", duration_sec=6.0)
@@ -333,6 +336,7 @@ def test_t6_upload_wait_failure_deletes_remote_file(tmp_path: Path, monkeypatch)
     assert deleted == ["files/stuck_1"]
 
 
+@pytest.mark.slow
 def test_t7_zero_candidates_without_force_preserves_existing_highlights(tmp_path: Path, monkeypatch) -> None:
     """T7: running --stage fine with 0 windows and force=False must NOT wipe previously saved highlights."""
     vod = _generate_test_video(tmp_path / "keep_hl.mp4", duration_sec=10.0)
@@ -380,7 +384,8 @@ def test_t7_zero_candidates_without_force_preserves_existing_highlights(tmp_path
             )
         ),
     )
-    scanner = ApexMatchScanner(cfg, db, analyzer=GeminiVideoAnalyzer(cfg, client=client))
+    logs: list[str] = []
+    scanner = ApexMatchScanner(cfg, db, analyzer=GeminiVideoAnalyzer(cfg, client=client), progress_cb=logs.append)
     scanner.scan_video(vod, stage="coarse", force=False)
 
     # Even if a fine pass runs with 0 windows and force=False, existing highlights remain intact
@@ -393,3 +398,4 @@ def test_t7_zero_candidates_without_force_preserves_existing_highlights(tmp_path
     scanner.scan_video(vod, stage="fine", force=False)
     assert len(db.query_highlights()) == 1
     assert db.get_scanned_video(vh)
+    assert any("未发现候选区间" in line and "保留既有高光" in line for line in logs)

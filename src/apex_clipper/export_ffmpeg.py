@@ -17,6 +17,7 @@ from .ffmpeg_utils import (
     encoder_quality_args,
     ensure_ffmpeg_available,
     probe_video,
+    validate_video_clip,
 )
 from .schemas import CATEGORY_FOLDER_MAP, HighlightRecord
 
@@ -64,6 +65,30 @@ def _run_ffmpeg(cmd: list[str]) -> None:
         raise RuntimeError(f"FFmpeg 渲染失败:\n{tail}")
 
 
+def _run_ffmpeg_atomic(cmd_without_output: list[str], destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        dir=destination.parent,
+        prefix=f".{destination.stem}.tmp_",
+        suffix=destination.suffix or ".mp4",
+        delete=False,
+    ) as tmp:
+        staging = Path(tmp.name)
+    try:
+        _run_ffmpeg([*cmd_without_output, str(staging)])
+        staging.replace(destination)
+    finally:
+        staging.unlink(missing_ok=True)
+
+
+def _expected_clip_duration(rec: HighlightRecord, src_duration_sec: Optional[float]) -> float:
+    start = max(0.0, float(rec.start_sec))
+    end = float(rec.end_sec)
+    if src_duration_sec is not None and src_duration_sec > 0 and start < src_duration_sec:
+        end = min(end, src_duration_sec)
+    return max(0.5, end - start)
+
+
 def archive_highlights(
     db: HighlightDatabase,
     records: list[HighlightRecord],
@@ -78,12 +103,21 @@ def archive_highlights(
     archive_root = config.resolve_path(config.library.archive_dir)
     archive_root.mkdir(parents=True, exist_ok=True)
     exported: list[Path] = []
+    src_duration_cache: dict[Path, Optional[float]] = {}
 
     for idx, rec in enumerate(records):
         src = Path(rec.source_video)
         if not src.exists():
             log(f"  [跳过] 找不到原视频: {src}")
             continue
+
+        src_key = src.resolve()
+        if src_key not in src_duration_cache:
+            try:
+                src_duration_cache[src_key] = probe_video(src_key).duration_sec
+            except Exception:
+                src_duration_cache[src_key] = None
+        expected_dur = _expected_clip_duration(rec, src_duration_cache[src_key])
 
         cat_folder = CATEGORY_FOLDER_MAP.get(rec.category, f"99_{_sanitize_filename(rec.category)}")
         dest_dir = archive_root / cat_folder
@@ -94,10 +128,21 @@ def archive_highlights(
         fname = f"{rec.tier}_{rec.score:.1f}_{rec.knock_count}K{wipe_tag}_id{rec.id or idx:04d}_{caption_slug}.mp4"
         out_path = dest_dir / fname
 
+        reuse_existing = False
         if out_path.exists() and not overwrite:
-            log(f"  · [{idx + 1}/{len(records)}] 已存在，跳过: {out_path.name}")
-        else:
-            log(f"  · [{idx + 1}/{len(records)}] 切出归档: {cat_folder}/{out_path.name}")
+            ok, reason = validate_video_clip(out_path, expected_duration_sec=expected_dur)
+            if ok:
+                reuse_existing = True
+                log(f"  · [{idx + 1}/{len(records)}] 已存在且校验通过，跳过: {out_path.name}")
+            else:
+                log(
+                    f"  · [{idx + 1}/{len(records)}] 旧归档校验未通过（{reason}），重新切片: "
+                    f"{cat_folder}/{out_path.name}"
+                )
+
+        if not reuse_existing:
+            if not out_path.exists() or overwrite:
+                log(f"  · [{idx + 1}/{len(records)}] 切出归档: {cat_folder}/{out_path.name}")
             cut_clip(
                 video_path=src,
                 start_sec=rec.start_sec,
@@ -106,6 +151,7 @@ def archive_highlights(
                 lossless=lossless,
                 encoder=config.export.video_encoder,
                 crf=config.export.crf,
+                expected_duration_sec=expected_dur,
             )
 
         if rec.id is not None:
@@ -272,7 +318,7 @@ def export_montage_mp4(
 
         if bgm_path is None:
             log("正在无损拼接最终 MP4...")
-            _run_ffmpeg(
+            _run_ffmpeg_atomic(
                 [
                     "ffmpeg",
                     "-y",
@@ -288,8 +334,8 @@ def export_montage_mp4(
                     "copy",
                     "-movflags",
                     "+faststart",
-                    str(out),
-                ]
+                ],
+                out,
             )
             return out
 
@@ -336,7 +382,7 @@ def export_montage_mp4(
         )
 
         log("正在混音 BGM（含击杀瞬间闪避）并封装最终 MP4...")
-        _run_ffmpeg(
+        _run_ffmpeg_atomic(
             [
                 "ffmpeg",
                 "-y",
@@ -360,7 +406,7 @@ def export_montage_mp4(
                 "256k",
                 "-movflags",
                 "+faststart",
-                str(out),
-            ]
+            ],
+            out,
         )
         return out

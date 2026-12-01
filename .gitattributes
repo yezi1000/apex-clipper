@@ -1,0 +1,33 @@
+# Normalize text files to LF across Windows/macOS/Linux checkouts
+* text=auto eol=lf
+
+*.py text eol=lf
+*.pyi text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.toml text eol=lf
+*.json text eol=lf
+*.html text eol=lf
+*.js text eol=lf
+*.css text eol=lf
+*.txt text eol=lf
+*.sh text eol=lf
+
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary media and database files
+*.mp4 binary
+*.mkv binary
+*.mov binary
+*.mp3 binary
+*.wav binary
+*.flac binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.db binary
+*.sqlite binary
