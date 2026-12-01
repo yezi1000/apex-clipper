@@ -92,6 +92,7 @@ class ProxyConfig(BaseModel):
     merge_gap_sec: float = 10.0
 
     min_audio_rms_db: Optional[float] = None
+    coarse_strategy: str = "cloud"  # "cloud" (baseline) or "hybrid" (local visual+HUD+audio union)
 
 
 class LibraryConfig(BaseModel):

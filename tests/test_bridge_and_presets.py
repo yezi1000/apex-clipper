@@ -269,9 +269,10 @@ def test_observed_kill_normalizes_attribution_aliases() -> None:
 
 
 def test_hud_guardrail_blocks_teammate_win_hallucination() -> None:
+    from apex_clipper.attribution import evaluate_fine_result
     from apex_clipper.schemas import FineScanResult
 
-    hallucinated = FineScanResult.model_validate(
+    raw = FineScanResult.model_validate(
         {
             "hud_check": {
                 "player_name": "PlayerOne",
@@ -304,19 +305,37 @@ def test_hud_guardrail_blocks_teammate_win_hallucination() -> None:
             ],
         }
     )
-    h = hallucinated.highlights[0]
+    # Raw model output must remain intact without in-place destructive mutation
+    assert raw.highlights[0].is_valid_highlight is True
+    assert raw.highlights[0].score == 8.0
+    assert raw.events[0].attribution == "player"
+
+    evaluation = evaluate_fine_result(raw, window_start=100.0, window_end=120.0)
+    h = evaluation.resolved_result.highlights[0]
     assert h.is_valid_highlight is False
     assert h.score <= 4.5
     assert h.knock_count == 0
     assert h.is_squad_wipe is False
     assert h.kills == []
-    assert hallucinated.events == []
+    # Conflicted event is preserved (not deleted) and downgraded to uncertain with evidence & frame bounds
+    assert evaluation.has_conflict is True
+    assert len(evaluation.events) == 1
+    ev = evaluation.events[0]
+    assert ev.raw_attribution == "player"
+    assert ev.attribution == "uncertain"
+    assert ev.conflict is True
+    assert ev.rule_action == "downgraded_to_uncertain"
+    assert ev.before_frame_sec == pytest.approx(111.9)
+    assert ev.after_frame_sec == pytest.approx(117.4)
+    assert "3252→3252" in ev.rule_reason
+    assert evaluation.resolved_result.events[0].attribution == "uncertain"
 
 
 def test_hud_guardrail_preserves_funny_fails_and_real_knocks() -> None:
+    from apex_clipper.attribution import evaluate_fine_result
     from apex_clipper.schemas import FineScanResult
 
-    funny = FineScanResult.model_validate(
+    funny_raw = FineScanResult.model_validate(
         {
             "hud_check": {
                 "player_name": "PlayerOne",
@@ -345,12 +364,13 @@ def test_hud_guardrail_preserves_funny_fails_and_real_knocks() -> None:
             ],
         }
     )
+    funny = evaluate_fine_result(funny_raw).resolved_result
     assert funny.highlights[0].is_valid_highlight is True
     assert funny.highlights[0].score == 7.5
     assert len(funny.highlights[0].kills) == 1
 
     # Real knock without finish: kills stay flat, damage increases -> must NOT be blocked!
-    real_knock = FineScanResult.model_validate(
+    real_knock_raw = FineScanResult.model_validate(
         {
             "hud_check": {
                 "player_name": "PlayerOne",
@@ -381,6 +401,9 @@ def test_hud_guardrail_preserves_funny_fails_and_real_knocks() -> None:
             ],
         }
     )
+    real_eval = evaluate_fine_result(real_knock_raw, window_start=20.0, window_end=35.0)
+    real_knock = real_eval.resolved_result
+    assert real_eval.has_conflict is False
     assert real_knock.highlights[0].is_valid_highlight is True
     assert real_knock.highlights[0].score == 8.2
     assert real_knock.highlights[0].knock_count == 1

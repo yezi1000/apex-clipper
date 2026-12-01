@@ -57,6 +57,8 @@ proxy:
 
   # 跳过完全无声的代理块（dB 阈值，设为 null 可关闭）
   min_audio_rms_db: null
+  # 粗扫策略："cloud"（默认，整局云端粗扫对照）或 "hybrid"（本地低清动态+高清HUD局部+音频并集试验）
+  coarse_strategy: "cloud"
 
 library:
   db_path: "data/highlights.db"

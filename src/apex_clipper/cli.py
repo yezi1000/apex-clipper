@@ -14,6 +14,12 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from .bad_cases import (
+    export_bad_cases,
+    prepare_replay_manifest,
+    replay_bad_cases_rules,
+    replay_bad_cases_windows,
+)
 from .beat_sync import analyze_bgm, plan_timeline
 from .bridge import import_fine_results, prepare_coarse_batch, prepare_fine_batch
 from .config import AppConfig, SCAN_PRESETS, apply_preset, load_config
@@ -22,6 +28,7 @@ from .database import HighlightDatabase
 from .export_ffmpeg import archive_highlights, export_montage_mp4
 from .export_jianying import export_jianying_draft
 from .ffmpeg_utils import discover_videos, probe_video, compute_fast_file_hash
+from .hybrid_coarse import benchmark_local_hybrid_against_db
 from .review import ReviewLibrary
 from .review_server import serve
 from .scanner import ApexMatchScanner
@@ -49,6 +56,16 @@ def _fmt_time(sec: float) -> str:
     m = int(sec // 60)
     r = sec % 60
     return f"{m:02d}:{r:04.1f}"
+
+
+def _fmt_bytes(num_bytes: int) -> str:
+    if num_bytes >= 1024 * 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024 * 1024):.2f} GB"
+    if num_bytes >= 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.2f} MB"
+    if num_bytes >= 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes} B"
 
 
 def _open_db(cfg: AppConfig) -> HighlightDatabase:
@@ -118,6 +135,7 @@ def cmd_scan(
     fine_thinking: Optional[str] = typer.Option(None, "--fine-thinking", help="Stage 2 思考深度: low / medium / high"),
     coarse_fps: Optional[float] = typer.Option(None, "--coarse-fps", help="Stage 1 粗扫采样帧率 (默认 1.5)"),
     fine_fps: Optional[float] = typer.Option(None, "--fine-fps", help="Stage 2 精析采样帧率 (如 3.0 或 6.0)"),
+    coarse_strategy: Optional[str] = typer.Option(None, "--coarse-strategy", help="粗扫策略: cloud (默认云端对照) / hybrid (本地多信号并集试验)"),
     min_score: Optional[float] = typer.Option(None, "--min-score", help="覆盖推荐片段最低评分 (1.0-10.0)"),
     force: bool = typer.Option(False, "--force", "-f", help="强制重新扫描已入库的视频"),
     agentic: bool = typer.Option(False, "--agentic", help="Stage 1 粗扫启用 Gemini Agentic 动态视频导航模式"),
@@ -143,6 +161,11 @@ def cmd_scan(
         cfg.proxy.coarse_fps = coarse_fps
     if fine_fps is not None:
         cfg.proxy.fine_fps = fine_fps
+    if coarse_strategy:
+        st_clean = coarse_strategy.strip().lower()
+        if st_clean not in {"cloud", "hybrid"}:
+            raise typer.BadParameter("--coarse-strategy 仅支持 cloud 或 hybrid")
+        cfg.proxy.coarse_strategy = st_clean
     if min_score is not None:
         cfg.library.min_score_to_keep = min_score
     if agentic:
@@ -175,6 +198,10 @@ def cmd_scan(
     total_out_tok = 0
     total_usd = 0.0
     total_cny = 0.0
+    total_uploaded_bytes = 0
+    total_uploads = 0
+    total_dup_uploads = 0
+    total_reused_chunks = 0
     for idx, vp in enumerate(videos, start=1):
         console.rule(f"[{idx}/{len(videos)}] {vp.name}")
         summary = scanner.scan_video(vp, force=force, stage=stage, window_ids=window_ids)
@@ -183,11 +210,17 @@ def cmd_scan(
         total_out_tok += summary.output_tokens
         total_usd += summary.cost_usd
         total_cny += summary.cost_cny
+        total_uploaded_bytes += summary.uploaded_bytes
+        total_uploads += summary.upload_count
+        total_dup_uploads += summary.duplicate_uploads
+        total_reused_chunks += summary.reused_chunks
 
     console.print(
-        f"\n[bold green]扫描完成！本次新入库 {total_saved} 条高光。[/bold green] "
-        f"[cyan]Token 消耗: in={total_in_tok / 1000:.1f}K / out+think={total_out_tok / 1000:.1f}K | "
-        f"估算费用: ${total_usd:.4f} (¥{total_cny:.2f})[/cyan]"
+        f"\n[bold green]扫描完成！本次新入库 {total_saved} 条高光。[/bold green]\n"
+        f"[cyan]模型费用: in={total_in_tok / 1000:.1f}K / out+think={total_out_tok / 1000:.1f}K | "
+        f"估算费用: ${total_usd:.4f} (¥{total_cny:.2f})[/cyan]\n"
+        f"[magenta]上传流量: {_fmt_bytes(total_uploaded_bytes)}（上传 {total_uploads} 次，"
+        f"重复上传 {total_dup_uploads} 次，复用粗扫块 {total_reused_chunks} 个）[/magenta]"
     )
 
     if archive and total_saved > 0:
@@ -364,12 +397,20 @@ def cmd_stats(
     st = db.get_stats()
 
     usage = st.get("usage", {})
+    transfer = st.get("transfer", {})
     cost_line = ""
     if usage.get("api_calls", 0) > 0:
         cost_line = (
-            f"\n累计 API 消耗:  [bold cyan]{usage['api_calls']}[/bold cyan] 次调用（响应无效 {usage['invalid_responses']} 次） | "
+            f"\n累计模型费用:   [bold cyan]{usage['api_calls']}[/bold cyan] 次调用（响应无效 {usage['invalid_responses']} 次） | "
             f"in={usage['input_tokens'] / 1000:.1f}K / out+think={usage['output_tokens'] / 1000:.1f}K | "
             f"[bold yellow]${usage['cost_usd']:.4f} (¥{usage['cost_cny']:.2f})[/bold yellow]"
+        )
+    transfer_line = ""
+    if transfer.get("upload_count", 0) > 0 or transfer.get("reused_chunks", 0) > 0:
+        transfer_line = (
+            f"\n累计上传流量:   [bold magenta]{_fmt_bytes(transfer['uploaded_bytes'])}[/bold magenta] | "
+            f"上传 {transfer['upload_count']} 次（重复 {transfer['duplicate_uploads']} 次） | "
+            f"复用粗扫块 [bold green]{transfer['reused_chunks']}[/bold green] 个"
         )
 
     summary = (
@@ -377,7 +418,7 @@ def cmd_stats(
         f"入库高光总数:   [bold cyan]{st['highlight_count']}[/bold cyan] 条（总时长 {st['total_highlight_sec'] / 60:.1f} 分钟）\n"
         f"S级(9.0+) / A级(8.0+): [bold red]{st['s_tier_count']}[/bold red] / [bold yellow]{st['a_tier_count']}[/bold yellow]\n"
         f"总击倒数 / 灭队次数:    [bold green]{st['total_knocks']}[/bold green] / [bold magenta]{st['squad_wipes']}[/bold magenta]"
-        f"{cost_line}"
+        f"{cost_line}{transfer_line}"
     )
     console.print(Panel.fit(summary, title="Apex Clipper · 素材库概览"))
 
@@ -406,6 +447,23 @@ def cmd_stats(
                 f"${row['cost_usd']:.4f} (¥{row['cost_cny']:.2f})",
             )
         console.print(mt)
+
+    if transfer.get("by_video"):
+        tt = Table(title="按录像代理上传流量与块复用统计（独立于模型费用）")
+        tt.add_column("录像", style="cyan")
+        tt.add_column("实际上传流量", justify="right", style="magenta")
+        tt.add_column("上传次数", justify="right")
+        tt.add_column("重复上传", justify="right", style="yellow")
+        tt.add_column("复用粗扫块", justify="right", style="green")
+        for row in transfer["by_video"]:
+            tt.add_row(
+                str(row["video_name"]),
+                _fmt_bytes(int(row["uploaded_bytes"])),
+                str(row["upload_count"]),
+                str(row["duplicate_uploads"]),
+                str(row["reused_chunks"]),
+            )
+        console.print(tt)
 
     if export_json:
         p = db.export_json(export_json)
@@ -639,6 +697,152 @@ def cmd_export_jy(
     )
     console.print(f"\n[bold green]剪映草稿已生成：[/bold green]{draft_dir}")
     console.print("打开剪映客户端即可在草稿列表看到该项目，可直接补充转场/震屏/调色并导出。")
+
+
+@app.command("export-cases")
+def cmd_export_cases(
+    output: Path = typer.Option(Path("data/bad_cases.json"), "--output", "-o", help="导出的 bad case JSON 路径"),
+    config: Optional[Path] = typer.Option(None, "--config", "-c"),
+    include_inactive: bool = typer.Option(False, "--include-inactive", help="包含已撤销的标注及其修订历史"),
+    include_clips: bool = typer.Option(False, "--include-clips", help="同时切出受影响区间的离线精析短片"),
+) -> None:
+    """导出审片台人工纠错与漏检 bad case 数据集（保留原始模型输出、规则结果与修订历史）。"""
+    cfg = load_config(config)
+    db = _open_db(cfg)
+    bundle = export_bad_cases(
+        db,
+        output,
+        include_inactive=include_inactive,
+        include_clips=include_clips,
+        config=cfg,
+    )
+    console.print(
+        f"[bold green]已导出 {bundle['case_count']} 条标注案例：[/bold green]{output.resolve()}"
+    )
+
+
+@app.command("replay-cases")
+def cmd_replay_cases(
+    cases_json: Path = typer.Argument(..., help="export-cases 导出的 bad case JSON 路径"),
+    mode: str = typer.Option("rules", "--mode", help="回放模式: rules (零费用规则快回放) / api (仅重跑受影响区间) / bridge (导出定向回放清单)"),
+    config: Optional[Path] = typer.Option(None, "--config", "-c"),
+    output: Optional[Path] = typer.Option(None, "--output", "-o", help="保存回放报告或清单 JSON 的路径"),
+    tolerance: float = typer.Option(2.0, "--tolerance", help="事件时间匹配容差（秒）"),
+) -> None:
+    """改规则/提示词/模型后，定向回放 bad case 并对比旧结果、新结果与人工期望，报告修复与回退案例。"""
+    cfg = load_config(config)
+    db = _open_db(cfg)
+    mode_clean = mode.strip().lower()
+    if mode_clean == "bridge":
+        out_path = output or (cases_json.parent / "replay_fine_manifest.json")
+        manifest = prepare_replay_manifest(cases_json, cfg, out_path, db=db)
+        skipped_note = (
+            f"（跳过缺失/指纹不符样本 {len(manifest.get('skipped_cases', []))} 条）"
+            if manifest.get("skipped_cases")
+            else ""
+        )
+        console.print(
+            f"[green]已生成定向回放清单（{len(manifest['tasks'])} 个受影响区间）{skipped_note}：[/green]{out_path.resolve()}"
+        )
+        return
+    if mode_clean == "rules":
+        report = replay_bad_cases_rules(cases_json, time_tolerance_sec=tolerance)
+    elif mode_clean == "api":
+        report = replay_bad_cases_windows(
+            cases_json,
+            cfg,
+            db=db,
+            time_tolerance_sec=tolerance,
+            progress_cb=lambda m: console.print(m),
+        )
+    else:
+        raise typer.BadParameter("--mode 仅支持 rules / api / bridge")
+
+    s = report["summary"]
+    console.print(
+        Panel.fit(
+            f"回放模式: [cyan]{report['mode']}[/cyan]\n"
+            f"修复 (fixed): [bold green]{s['fixed']}[/bold green] | "
+            f"回退 (regressed): [bold red]{s['regressed']}[/bold red] | "
+            f"保持通过: {s['still_passing']} | 仍未通过: [yellow]{s['still_failing']}[/yellow] | "
+            f"人工待判: [magenta]{s.get('manual_review', 0)}[/magenta] | 跳过: {s['skipped']}",
+            title="Bad Case 定向回放报告",
+        )
+    )
+    if output:
+        output.resolve().write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        console.print(f"[green]详细回放报告已保存：[/green]{output.resolve()}")
+
+
+@app.command("eval-coarse")
+def cmd_eval_coarse(
+    cases_json: Path = typer.Argument(..., help="人工标注案例 JSON（用于对照云端粗扫与混合粗扫）"),
+    run_fine: bool = typer.Option(False, "--run-fine", help="对云端与混合两组窗口分别运行多模态精析，以衡量最终单杀找回率与误归率"),
+    config: Optional[Path] = typer.Option(None, "--config", "-c"),
+    output: Optional[Path] = typer.Option(None, "--output", "-o", help="保存对照评测 JSON"),
+) -> None:
+    """在人工标注录像上对比整局云端粗扫与本地混合粗扫（默认离线比较窗口覆盖率，--run-fine 跑完整精析对照）。"""
+    cfg = load_config(config)
+    db = _open_db(cfg)
+    comp = benchmark_local_hybrid_against_db(
+        db,
+        cases_json,
+        run_fine=run_fine,
+        config=cfg,
+        progress_cb=lambda m: console.print(m),
+    )
+
+    c, h = comp["cloud"], comp["hybrid"]
+    cb = c.get("upload_breakdown") or {}
+    hb = h.get("upload_breakdown") or {}
+
+    def _fmt_mb(val: Optional[float]) -> str:
+        return f"{val:.2f} MB" if val is not None else "-"
+
+    if comp["evaluation_mode"] == "window_coverage_offline":
+        t = Table(title="粗扫策略离线窗口覆盖率对照（未运行独立精析）")
+        t.add_column("指标", style="cyan")
+        t.add_column("云端粗扫 (cloud)", justify="right")
+        t.add_column("混合粗扫 (hybrid)", justify="right", style="magenta")
+        t.add_row("玩家事件窗口覆盖率", f"{c['window_coverage_rate'] * 100:.1f}%", f"{h['window_coverage_rate'] * 100:.1f}%")
+        t.add_row("候选窗口总数", str(c["candidate_windows"]), str(h["candidate_windows"]))
+        t.add_row("每局候选总时长", f"{c['window_minutes_per_match']:.2f} min", f"{h['window_minutes_per_match']:.2f} min")
+        t.add_row("粗扫实测上传", _fmt_mb(cb.get("coarse_measured_mb")), _fmt_mb(hb.get("coarse_measured_mb")))
+        t.add_row("精析实测上传", _fmt_mb(cb.get("fine_measured_mb")), _fmt_mb(hb.get("fine_measured_mb")))
+        t.add_row("待精析估算上传", _fmt_mb(cb.get("pending_fine_estimated_mb")), _fmt_mb(hb.get("pending_fine_estimated_mb")))
+        t.add_row(
+            "折合每小时总上传",
+            f"{c['upload_mb_per_hour']:.1f} MB/h ({c['upload_source']})",
+            f"{h['upload_mb_per_hour']:.1f} MB/h ({h['upload_source']})",
+        )
+        console.print(t)
+    else:
+        t = Table(title="粗扫策略端到端精析对照（Cloud Baseline vs Hybrid Local）")
+        t.add_column("指标", style="cyan")
+        t.add_column("云端粗扫 (cloud)", justify="right")
+        t.add_column("混合粗扫 (hybrid)", justify="right", style="magenta")
+        t.add_row("普通单杀找回率", f"{c['single_kill_recall'] * 100:.1f}%", f"{h['single_kill_recall'] * 100:.1f}%")
+        t.add_row("队友击倒误归率", f"{c['teammate_misattribution_rate'] * 100:.1f}%", f"{h['teammate_misattribution_rate'] * 100:.1f}%")
+        t.add_row("粗扫实测上传", _fmt_mb(cb.get("coarse_measured_mb")), _fmt_mb(hb.get("coarse_measured_mb")))
+        t.add_row("精析实测上传", _fmt_mb(cb.get("fine_measured_mb")), _fmt_mb(hb.get("fine_measured_mb")))
+        t.add_row(
+            "每小时录像总上传",
+            f"{c['upload_mb_per_hour']:.1f} MB/h ({c['upload_source']})",
+            f"{h['upload_mb_per_hour']:.1f} MB/h ({h['upload_source']})",
+        )
+        t.add_row("每局估算人工审核", f"{c['est_review_minutes_per_match']:.2f} min", f"{h['est_review_minutes_per_match']:.2f} min")
+        console.print(t)
+    console.print(f"默认模式结论：[bold]{comp['recommended_default']}[/bold] — {comp['rationale']}")
+    if comp.get("skipped_cases") or comp.get("missing_sources"):
+        console.print(
+            f"[yellow]已跳过样本: {len(comp.get('skipped_cases', []))} 条"
+            f"（缺失/指纹不符原片 {len(comp.get('missing_sources', []))} 个），"
+            f"有效参与评测: {comp.get('evaluated_videos', 0)} 局 / {comp.get('evaluated_cases', 0)} 条[/yellow]"
+        )
+    for warn in comp.get("baseline_warnings") or []:
+        console.print(f"[dim]提示：{warn}[/dim]")
+    if output:
+        output.resolve().write_text(json.dumps(comp, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":

@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
+from uuid import uuid4
 
-from .materials import save_analysis, scene_records, store_windows, windows_for
+from .attribution import evaluate_fine_result
+from .materials import record_coarse_batch, save_analysis, archive_scene_records, store_windows, windows_for
 from .config import AppConfig
 from .database import HighlightDatabase
 from .ffmpeg_utils import (
@@ -18,6 +20,7 @@ from .ffmpeg_utils import (
 )
 from .prompts import (
     COARSE_SYSTEM_PROMPT,
+    FINE_PROMPT_VERSION,
     FINE_SYSTEM_PROMPT,
     build_coarse_user_prompt,
     build_fine_user_prompt,
@@ -25,6 +28,7 @@ from .prompts import (
 from .scanner import merge_candidate_intervals
 from .schemas import (
     CoarseScanResult,
+    FINE_SCHEMA_VERSION,
     FineScanResult,
     HighlightRecord,
     inlined_json_schema,
@@ -206,7 +210,22 @@ def prepare_fine_batch(
 
         video_id = db.upsert_video(file_path=vp, file_hash=file_hash, duration_sec=meta.duration_sec,
                                    width=meta.width,height=meta.height,fps=meta.fps)
-        store_windows(db, video_id, merged, reset=True)
+        batch_run_id = uuid4().hex
+        store_windows(db, video_id, merged, reset=True, source_strategy="cloud", coarse_run_id=batch_run_id)
+        record_coarse_batch(
+            db,
+            run_id=batch_run_id,
+            video_id=video_id,
+            file_hash=file_hash,
+            strategy="cloud",
+            intervals=merged,
+            params={
+                "pad_before": config.proxy.fine_pad_before_sec,
+                "pad_after": config.proxy.fine_pad_after_sec,
+                "merge_gap": config.proxy.merge_gap_sec,
+                "mode": "antigravity_bridge",
+            },
+        )
         fine_dir = cache_dir / file_hash / "fine_v2"
         interval_items: list[dict[str, Any]] = []
         for idx, iv in enumerate(merged):
@@ -306,6 +325,7 @@ def import_fine_results(
             rescan=force,
         )
 
+        imported_ranges = {}
         fine_records: list[HighlightRecord] = []
         for iv in v_entry.get("intervals", []):
             iv_start = float(iv.get("start_sec", 0.0))
@@ -313,11 +333,22 @@ def import_fine_results(
             if not 0 <= iv_start < iv_end <= meta.duration_sec + 0.01:
                 raise ValueError("精析区间超出原片")
             iv_end = min(meta.duration_sec, iv_end)
-            parsed = FineScanResult.model_validate(iv)
-            save_analysis(db, video_id, iv_start, iv_end, parsed)
-            for valid, record in scene_records(vp, iv_start, iv_end, parsed):
-                if valid and record.score >= score_cutoff:
-                    fine_records.append(record)
+            raw_parsed = FineScanResult.model_validate(iv)
+            evaluation = evaluate_fine_result(raw_parsed, window_start=iv_start, window_end=iv_end)
+            save_analysis(
+                db,
+                video_id,
+                iv_start,
+                iv_end,
+                evaluation.resolved_result,
+                raw_result=raw_parsed,
+                evaluation=evaluation,
+                model=str(iv.get("model") or v_entry.get("model") or "antigravity"),
+                prompt_version=str(iv.get("prompt_version") or FINE_PROMPT_VERSION),
+                schema_version=FINE_SCHEMA_VERSION,
+                rule_version=evaluation.rule_version,
+            )
+            imported_ranges[(round(iv_start, 3), round(iv_end, 3))] = None
 
         with db._connect() as conn:
             has_windows = conn.execute("SELECT 1 FROM coarse_runs WHERE video_id=?", (video_id,)).fetchone()
@@ -326,16 +357,14 @@ def import_fine_results(
             videos_processed += 1
             log(f"[部分完成] {vp.name}：本次分析已可在审片台使用，其余区间仍待精析。")
             continue
-        imported_ranges = {(round(float(iv.get("start_sec",0)),3), round(float(iv.get("end_sec",meta.duration_sec)),3))
-                           for iv in v_entry.get("intervals",[])}
-        batch_keys = {(r.start_sec,r.end_sec,r.peak_moment_sec) for r in fine_records}
-        for w in all_windows:
-            if (w["start"],w["end"]) in imported_ranges:
-                continue
-            for valid, record in scene_records(vp,w["start"],w["end"],FineScanResult.model_validate_json(w["result"])):
-                if valid and record.score >= score_cutoff:
-                    fine_records.append(record)
-        saved = [r for r in db.add_highlights(video_id, fine_records, replace=force)
+        by_range = {(w["start"], w["end"]): w for w in all_windows}
+        for bounds in imported_ranges:
+            fine_records.extend(archive_scene_records(vp, by_range[bounds], score_cutoff))
+        batch_keys = {(r.start_sec, r.end_sec, r.peak_moment_sec) for r in fine_records}
+        for bounds, window in by_range.items():
+            if bounds not in imported_ranges:
+                fine_records.extend(archive_scene_records(vp, window, score_cutoff))
+        saved = [r for r in db.add_highlights(video_id, fine_records, replace=force, preserve_on_empty_scan=not all_windows)
                  if (r.start_sec,r.end_sec,r.peak_moment_sec) in batch_keys]
         total_saved += len(saved)
         saved_ids.extend([r.id for r in saved if r.id is not None])

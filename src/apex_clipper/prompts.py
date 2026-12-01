@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+
 
 def _fmt_mmss(sec: float) -> str:
     m = int(sec // 60)
@@ -86,3 +89,31 @@ def build_fine_user_prompt(clip_duration_sec: float, coarse_hint: str = "") -> s
         f"严禁把队友破甲播报或队友收割误算为玩家操作；再对照顶部黄色时间码精读时间戳，按 'MM:SS.s' 格式输出 "
         f"clip_start、clip_end、peak_moment、events 和 kills，完成武器/传奇识别、客观评分和集锦短标题 hook_caption。"
     )
+
+
+def compute_coarse_prompt_version(
+    system_prompt: str = COARSE_SYSTEM_PROMPT,
+    sample_user_prompt: str | None = None,
+) -> str:
+    payload = [
+        system_prompt,
+        sample_user_prompt if sample_user_prompt is not None else build_coarse_user_prompt(1.0, 0),
+    ]
+    digest = hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
+    return f"coarse_prompt_v2:{digest}"
+
+
+def compute_fine_prompt_version(
+    system_prompt: str = FINE_SYSTEM_PROMPT,
+    sample_user_prompt: str | None = None,
+) -> str:
+    payload = [
+        system_prompt,
+        sample_user_prompt if sample_user_prompt is not None else build_fine_user_prompt(1.0, ""),
+    ]
+    digest = hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
+    return f"fine_prompt_v2:{digest}"
+
+
+COARSE_PROMPT_VERSION = compute_coarse_prompt_version()
+FINE_PROMPT_VERSION = compute_fine_prompt_version()

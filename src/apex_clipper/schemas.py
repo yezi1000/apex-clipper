@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from typing import Any, Literal, Optional
 
@@ -308,45 +310,15 @@ class FineScanResult(BaseModel):
         description="Usually 0 or 1 highlight per candidate fight, or 2-3 if multiple distinct highlights occurred in the window.",
     )
 
-    @model_validator(mode="after")
-    def _enforce_hud_grounding(self) -> "FineScanResult":
-        hc = self.hud_check
-        if hc is None:
-            return self
 
-        kills_increased = hc.kills_before >= 0 and hc.kills_after > hc.kills_before
-        damage_increased = hc.damage_before >= 0 and hc.damage_after > hc.damage_before
-        kills_flat = hc.kills_before >= 0 and hc.kills_after >= 0 and hc.kills_after <= hc.kills_before
-        damage_flat = hc.damage_before >= 0 and hc.damage_after >= 0 and hc.damage_after <= hc.damage_before
+def compute_schema_version(model_cls: type[BaseModel], prefix: str = "schema_v2") -> str:
+    raw = json.dumps(model_cls.model_json_schema(), sort_keys=True, ensure_ascii=False)
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+    return f"{prefix}:{digest}"
 
-        confirmed_no_player_hit = (
-            (hc.player_dealt_damage == "no" and not damage_increased and not kills_increased)
-            or (damage_flat and kills_flat and hc.player_dealt_damage != "yes")
-        )
-        if not confirmed_no_player_hit:
-            return self
 
-        for h in self.highlights:
-            h.knock_count = 0
-            h.headshot_count = 0
-            h.is_squad_wipe = False
-            h.is_clutch = False
-            h.kills = [k for k in h.kills if k.event_type == "funny_fail"]
-            if h.category != "搞笑下饭":
-                h.is_valid_highlight = False
-                h.score = min(h.score, 4.5)
-                if _HUD_GUARDRAIL_NOTE not in h.reason:
-                    h.reason = (f"{h.reason.rstrip()} {_HUD_GUARDRAIL_NOTE}").strip()
-
-        if self.events is not None:
-            if hc.player_dealt_damage == "no":
-                self.events = [e for e in self.events if e.attribution != "player"]
-            else:
-                for e in self.events:
-                    if e.attribution == "player":
-                        e.attribution = "uncertain"
-
-        return self
+COARSE_SCHEMA_VERSION = compute_schema_version(CoarseScanResult, prefix="coarse_schema_v2")
+FINE_SCHEMA_VERSION = compute_schema_version(FineScanResult, prefix="fine_schema_v2")
 
 
 # ---------- Stored Library Record ----------

@@ -46,11 +46,28 @@ def make_server(library, port=0, config=None):
                 return
             try:
                 size = int(self.headers.get("Content-Length", 0))
-                if not 0 < size <= 32768 or not self.path.startswith("/api/"):
+                if not 0 < size <= 65536 or not self.path.startswith("/api/"):
                     raise ValueError("无效请求")
                 data = json.loads(self.rfile.read(size))
-                value = library.change(self.path[5:], data)
-                self.reply(200, {"value": value})
+                op = self.path[5:]
+                if op == "annotate":
+                    ann = library.annotate(data)
+                    self.reply(200, {"value": ann["id"], "annotation": ann})
+                    return
+                if op == "annotate-revise":
+                    ann = library.revise_annotation(int(data["id"]), data)
+                    self.reply(200, {"value": ann["id"], "annotation": ann})
+                    return
+                if op == "annotate-undo":
+                    ann = library.set_annotation_active(int(data["id"]), active=False)
+                    self.reply(200, {"value": ann["id"], "annotation": ann})
+                    return
+                if op == "annotate-restore":
+                    ann = library.set_annotation_active(int(data["id"]), active=True)
+                    self.reply(200, {"value": ann["id"], "annotation": ann})
+                    return
+                result = library.change_detail(op, data)
+                self.reply(200, result)
             except (KeyError, TypeError, ValueError, sqlite3.IntegrityError) as exc:
                 self.reply(400, {"error": str(exc)})
 
@@ -58,12 +75,76 @@ def make_server(library, port=0, config=None):
             if not self.authorized():
                 return
             url = urlsplit(self.path)
+            qs = parse_qs(url.query)
+
+            def q_first(name, default=""):
+                vals = qs.get(name)
+                return vals[0] if vals else default
+
+            def q_int(name, default=None):
+                raw = q_first(name, "")
+                if not raw or raw == "all":
+                    return default
+                return int(raw)
+
             if url.path == "/":
                 self.reply(
                     200,
                     Path(__file__).with_name("review.html").read_bytes(),
                     "text/html; charset=utf-8",
                 )
+            elif url.path == "/api/bootstrap":
+                self.reply(
+                    200,
+                    dict(
+                        library.bootstrap(),
+                        config=str(config.resolve()) if config else None,
+                    ),
+                )
+            elif url.path == "/api/assets":
+                try:
+                    payload = library.query_assets(
+                        video_id=q_int("video_id", None),
+                        status_filter=q_first("filter", "all"),
+                        kind=q_first("kind", ""),
+                        weapon=q_first("weapon", ""),
+                        sort=q_first("sort", "time"),
+                        search=q_first("q", ""),
+                        page=q_int("page", 1) or 1,
+                        page_size=q_int("page_size", 50) or 50,
+                    )
+                    self.reply(200, payload)
+                except ValueError as exc:
+                    self.reply(400, {"error": str(exc)})
+            elif url.path == "/api/windows":
+                try:
+                    self.reply(
+                        200,
+                        {"windows": library.query_windows(video_id=q_int("video_id", None))},
+                    )
+                except ValueError as exc:
+                    self.reply(400, {"error": str(exc)})
+            elif url.path == "/api/annotations":
+                try:
+                    include_inactive = q_first("include_inactive", "0") in {"1", "true"}
+                    anns = library.list_annotations(
+                        video_id=q_int("video_id", None),
+                        include_inactive=include_inactive,
+                    )
+                    self.reply(200, {"annotations": anns})
+                except ValueError as exc:
+                    self.reply(400, {"error": str(exc)})
+            elif match := re.fullmatch(r"/api/annotations/(\d+)/history", url.path):
+                self.reply(
+                    200,
+                    {"history": library.get_annotation_history(int(match[1]))},
+                )
+            elif match := re.fullmatch(r"/api/lists/(\d+)", url.path):
+                cut_list = library.get_cut_list(int(match[1]))
+                if cut_list is None:
+                    self.reply(404, {"error": "剪辑单不存在"})
+                else:
+                    self.reply(200, {"list": cut_list})
             elif url.path == "/api/state":
                 self.reply(
                     200,
