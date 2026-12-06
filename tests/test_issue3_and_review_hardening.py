@@ -7,7 +7,9 @@ import json
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import threading
+import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -19,7 +21,13 @@ from apex_clipper.beat_sync import plan_timeline
 from apex_clipper.config import AppConfig
 from apex_clipper.database import HighlightDatabase
 from apex_clipper.export_ffmpeg import archive_highlights, export_montage_mp4
-from apex_clipper.ffmpeg_utils import compute_fast_file_hash, cut_clip, probe_video, validate_video_clip
+from apex_clipper.ffmpeg_utils import (
+    compute_fast_file_hash,
+    cut_clip,
+    probe_video,
+    replace_file_atomic,
+    validate_video_clip,
+)
 from apex_clipper.materials import upsert_review_asset_row
 from apex_clipper.review import ReviewLibrary
 from apex_clipper.review_server import make_server
@@ -621,3 +629,170 @@ def test_astra_p2_undo_and_restore_enforce_expected_revision(tmp_path: Path) -> 
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+@pytest.mark.slow
+def test_audio_cannot_mask_truncated_video_in_archive_and_montage(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """P1: an MP4 with 1s video + 8s audio reports container duration ~8s and passes demux,
+    but MUST fail video-stream duration validation in validate_video_clip, archive reuse, and montage export."""
+    cfg = AppConfig(base_dir=tmp_path)
+    cfg.export.video_encoder = "libx264"
+    db = HighlightDatabase(tmp_path / "av_mismatch.db")
+    vod = _generate_test_video(tmp_path / "full_12s.mp4", duration_sec=12.0)
+
+    # Synthesize a real 1s-video + 8s-audio MP4 (container duration=8s, video stream=1s)
+    short_vid_long_aud = tmp_path / "video1s_audio8s.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=30:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=8",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+faststart",
+            str(short_vid_long_aud),
+        ],
+        check=True,
+    )
+    meta = probe_video(short_vid_long_aud)
+    assert meta.duration_sec >= 7.5
+    assert meta.video_duration_sec is not None
+    assert meta.video_duration_sec == pytest.approx(1.0, abs=0.25)
+
+    ok, reason = validate_video_clip(short_vid_long_aud, expected_duration_sec=8.0)
+    assert ok is False
+    assert "视频流片长过短" in reason
+
+    # 1) Archive reuse must reject the 1s-video/8s-audio file and re-cut a complete ~8s clip
+    recs = _seed_highlight(db, vod, start=1.0, end=9.0)
+    first = archive_highlights(db, recs, cfg, lossless=True)
+    target = first[0]
+    target.write_bytes(short_vid_long_aud.read_bytes())
+    db.update_archive_path(recs[0].id, "")
+
+    rebuilt = archive_highlights(db, recs, cfg, lossless=True, overwrite=False)
+    assert rebuilt == [target]
+    rebuilt_meta = probe_video(target)
+    assert rebuilt_meta.video_duration_sec is not None and rebuilt_meta.video_duration_sec >= 7.0
+    assert validate_video_clip(target, expected_duration_sec=8.0)[0] is True
+
+    # 2) Montage export must reject 1s-video/8s-audio staging output and preserve existing finished file
+    out_montage = tmp_path / "finished_montage.mp4"
+    _generate_test_video(out_montage, duration_sec=8.0)
+    original_montage_bytes = out_montage.read_bytes()
+
+    planned, _ = plan_timeline(recs, beat_grid=None, preserve_order=True)
+    real_run_ffmpeg = export_ffmpeg._run_ffmpeg
+
+    def fake_av_mismatch_final(cmd: list[str]) -> None:
+        dest = Path(cmd[-1])
+        if dest.parent == out_montage.parent and ".tmp_" in dest.name:
+            dest.write_bytes(short_vid_long_aud.read_bytes())
+            return
+        real_run_ffmpeg(cmd)
+
+    monkeypatch.setattr(export_ffmpeg, "_run_ffmpeg", fake_av_mismatch_final)
+    with pytest.raises(RuntimeError, match="合集导出校验失败"):
+        export_montage_mp4(planned, out_montage, cfg, bgm_path=None, fps=30, add_captions=False)
+
+    assert out_montage.read_bytes() == original_montage_bytes
+    assert validate_video_clip(out_montage, expected_duration_sec=8.0)[0] is True
+    assert list(out_montage.parent.glob(".*.tmp_*.mp4")) == []
+
+
+@pytest.mark.slow
+def test_locked_target_overwrite_preserves_file_and_recovers_on_retry(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Windows player lock / PermissionError on overwrite: preserves original valid archive,
+    cleans up staging temp file, succeeds on transient unlock, and succeeds on retry after unlock."""
+    cfg = AppConfig(base_dir=tmp_path)
+    db = HighlightDatabase(tmp_path / "win_lock.db")
+    vod = _generate_test_video(tmp_path / "match.mp4", duration_sec=10.0)
+    recs = _seed_highlight(db, vod, start=1.0, end=7.0)
+
+    target = archive_highlights(db, recs, cfg, lossless=True)[0]
+    original_bytes = target.read_bytes()
+    assert validate_video_clip(target, expected_duration_sec=6.0)[0] is True
+
+    # 1) Persistent lock while overwriting -> clear PermissionError, original file untouched, no leftover tmp
+    if sys.platform == "win32":
+        # Real Windows OS-level file handle lock (just like VLC/PotPlayer/Explorer preview holding the MP4)
+        with target.open("rb"):
+            with pytest.raises(PermissionError, match="正被播放器或其他程序占用"):
+                archive_highlights(db, recs, cfg, lossless=True, overwrite=True)
+    else:
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                ffmpeg_utils,
+                "replace_file_atomic",
+                lambda s, d, **kw: (_ for _ in ()).throw(
+                    PermissionError(f"目标文件正被播放器或其他程序占用，无法替换 ({d.name})")
+                ),
+            )
+            with pytest.raises(PermissionError, match="正被播放器或其他程序占用"):
+                archive_highlights(db, recs, cfg, lossless=True, overwrite=True)
+
+    assert target.read_bytes() == original_bytes
+    assert validate_video_clip(target, expected_duration_sec=6.0)[0] is True
+    assert list(target.parent.glob(".*.tmp_*.mp4")) == []
+
+    # 2) Once the player releases the lock, retry succeeds cleanly
+    retried = archive_highlights(db, recs, cfg, lossless=True, overwrite=True)
+    assert retried == [target]
+    assert validate_video_clip(target, expected_duration_sec=6.0)[0] is True
+
+    # 3) Transient lock released mid-retry succeeds without surfacing an error
+    staging = tmp_path / ".transient.tmp_1.mp4"
+    dest = tmp_path / "transient_target.mp4"
+    dest.write_bytes(b"old")
+    staging.write_bytes(b"new_ok")
+    if sys.platform == "win32":
+        fh = dest.open("rb")
+
+        def release_soon() -> None:
+            time.sleep(0.1)
+            fh.close()
+
+        releaser = threading.Thread(target=release_soon, daemon=True)
+        releaser.start()
+        try:
+            replace_file_atomic(staging, dest, retries=5, delay_sec=0.08)
+        finally:
+            releaser.join(timeout=2.0)
+            if not fh.closed:
+                fh.close()
+    else:
+        calls = {"n": 0}
+        real_replace = Path.replace
+
+        def flaky_replace(self: Path, other: Path):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise PermissionError("transient lock")
+            return real_replace(self, other)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(Path, "replace", flaky_replace)
+            replace_file_atomic(staging, dest, retries=3, delay_sec=0.01)
+
+    assert dest.read_bytes() == b"new_ok"
+    assert not staging.exists()

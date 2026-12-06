@@ -8,9 +8,10 @@ import math
 import shutil
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 
@@ -30,6 +31,7 @@ class VideoMetadata:
     has_audio: bool
     codec: str
     size_bytes: int
+    video_duration_sec: Optional[float] = None
 
 
 @dataclass
@@ -78,6 +80,93 @@ def compute_fast_file_hash(path: Path, sample_bytes: int = 2 * 1024 * 1024) -> s
     return h.hexdigest()[:16]
 
 
+def _parse_hms_duration(raw: Any) -> Optional[float]:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    parts = text.split(":")
+    try:
+        if len(parts) == 3:
+            val = int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+        elif len(parts) == 2:
+            val = int(parts[0]) * 60 + float(parts[1])
+        else:
+            val = float(text)
+    except ValueError:
+        return None
+    return val if math.isfinite(val) and val > 0 else None
+
+
+def _parse_stream_duration(stream: dict[str, Any]) -> Optional[float]:
+    raw_dur = stream.get("duration")
+    if raw_dur is not None:
+        try:
+            val = float(raw_dur)
+            if math.isfinite(val) and val > 0:
+                return val
+        except (TypeError, ValueError):
+            pass
+    tags = stream.get("tags")
+    if isinstance(tags, dict):
+        for k, v in tags.items():
+            if str(k).upper() == "DURATION":
+                parsed = _parse_hms_duration(v)
+                if parsed is not None:
+                    return parsed
+    return None
+
+
+def _probe_video_packet_duration(path: Path) -> Optional[float]:
+    """Compute actual video-stream duration from packet timestamps when stream metadata lacks duration."""
+    proc = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "packet=pts_time,duration_time",
+            "-of",
+            "csv=p=0",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if proc.returncode != 0:
+        return None
+    min_pts: Optional[float] = None
+    max_end: Optional[float] = None
+    dur_sum = 0.0
+    for line in proc.stdout.splitlines():
+        cols = [c.strip() for c in line.split(",")]
+        pts: Optional[float] = None
+        pkt_dur = 0.0
+        if cols and cols[0] not in ("", "N/A"):
+            try:
+                pts = float(cols[0])
+            except ValueError:
+                pts = None
+        if len(cols) > 1 and cols[1] not in ("", "N/A"):
+            try:
+                pkt_dur = max(0.0, float(cols[1]))
+            except ValueError:
+                pkt_dur = 0.0
+        dur_sum += pkt_dur
+        if pts is not None and math.isfinite(pts):
+            if min_pts is None or pts < min_pts:
+                min_pts = pts
+            end_t = pts + pkt_dur
+            if max_end is None or end_t > max_end:
+                max_end = end_t
+    if min_pts is not None and max_end is not None and max_end > min_pts:
+        return round(max_end - min_pts, 4)
+    return round(dur_sum, 4) if dur_sum > 0 else None
+
+
 def probe_video(video_path: str | Path) -> VideoMetadata:
     ensure_ffmpeg_available()
     path = Path(video_path).resolve()
@@ -109,7 +198,8 @@ def probe_video(video_path: str | Path) -> VideoMetadata:
         raise RuntimeError(f"文件不包含视频流: {path}")
 
     fmt = info.get("format", {})
-    duration = float(fmt.get("duration") or video_stream.get("duration") or 0.0)
+    video_duration = _parse_stream_duration(video_stream)
+    duration = float(fmt.get("duration") or video_duration or 0.0)
     width = int(video_stream.get("width") or 1920)
     height = int(video_stream.get("height") or 1080)
     codec = str(video_stream.get("codec_name") or "unknown")
@@ -134,6 +224,7 @@ def probe_video(video_path: str | Path) -> VideoMetadata:
         has_audio=has_audio,
         codec=codec,
         size_bytes=path.stat().st_size,
+        video_duration_sec=video_duration,
     )
 
 
@@ -268,7 +359,7 @@ def validate_video_clip(
     expected_duration_sec: Optional[float] = None,
     min_duration_ratio: float = 0.75,
 ) -> tuple[bool, str]:
-    """Verify that a video clip exists, probes cleanly, demuxes without corruption, and has a reasonable duration."""
+    """Verify that a video clip exists, probes cleanly, demuxes without corruption, and has a reasonable video-stream duration."""
     path = Path(video_path)
     if not path.is_file():
         return False, "文件不存在"
@@ -283,8 +374,15 @@ def validate_video_clip(
     except Exception as exc:
         return False, f"FFprobe 读取失败: {exc}"
 
-    if meta.duration_sec <= 0:
-        return False, f"无效片长 ({meta.duration_sec:.2f}s)"
+    # Always validate against actual video-stream duration so a longer audio track cannot mask a truncated video tail.
+    video_dur = meta.video_duration_sec
+    if video_dur is None or video_dur <= 0:
+        video_dur = _probe_video_packet_duration(path)
+    if video_dur is None or video_dur <= 0:
+        video_dur = meta.duration_sec
+
+    if video_dur <= 0:
+        return False, f"无效视频流片长 ({video_dur:.2f}s)"
 
     # Fast packet-level demux check catches truncated +faststart MP4s whose moov header still reports full duration.
     demux_proc = subprocess.run(
@@ -301,12 +399,40 @@ def validate_video_clip(
     if expected_duration_sec is not None and expected_duration_sec > 0:
         min_dur = max(0.4, min(expected_duration_sec * min_duration_ratio, expected_duration_sec - 0.5))
         max_dur = max(expected_duration_sec * 2.5, expected_duration_sec + 15.0)
-        if meta.duration_sec < min_dur:
-            return False, f"片长过短 ({meta.duration_sec:.2f}s < 预期最低 {min_dur:.2f}s)"
+        if video_dur < min_dur:
+            return (
+                False,
+                f"视频流片长过短 ({video_dur:.2f}s < 预期最低 {min_dur:.2f}s，容器总时长 {meta.duration_sec:.2f}s)",
+            )
+        if video_dur > max_dur:
+            return False, f"视频流片长异常过长 ({video_dur:.2f}s > 预期上限 {max_dur:.2f}s)"
         if meta.duration_sec > max_dur:
-            return False, f"片长异常过长 ({meta.duration_sec:.2f}s > 预期上限 {max_dur:.2f}s)"
+            return False, f"容器总时长异常过长 ({meta.duration_sec:.2f}s > 预期上限 {max_dur:.2f}s)"
 
     return True, ""
+
+
+def replace_file_atomic(
+    staging: Path,
+    destination: Path,
+    *,
+    retries: int = 3,
+    delay_sec: float = 0.15,
+) -> None:
+    """Atomically replace destination with staging, retrying briefly on transient Windows file locks."""
+    last_exc: Optional[PermissionError] = None
+    attempts = max(1, int(retries) + 1)
+    for attempt in range(attempts):
+        try:
+            staging.replace(destination)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+            if attempt + 1 < attempts:
+                time.sleep(delay_sec)
+    raise PermissionError(
+        f"目标文件正被播放器或其他程序占用，无法替换 ({destination.name})，请关闭占用后重试: {last_exc}"
+    ) from last_exc
 
 
 def _render_atomic(
@@ -333,7 +459,7 @@ def _render_atomic(
             )
             if not ok:
                 raise RuntimeError(f"生成的视频片段校验失败 ({destination.name}): {reason}")
-        staging.replace(destination)
+        replace_file_atomic(staging, destination)
     finally:
         staging.unlink(missing_ok=True)
 

@@ -17,6 +17,7 @@ from .ffmpeg_utils import (
     encoder_quality_args,
     ensure_ffmpeg_available,
     probe_video,
+    replace_file_atomic,
     validate_video_clip,
 )
 from .schemas import CATEGORY_FOLDER_MAP, HighlightRecord
@@ -88,7 +89,7 @@ def _run_ffmpeg_atomic(
         )
         if not ok:
             raise RuntimeError(f"合集导出校验失败 ({destination.name}): {reason}")
-        staging.replace(destination)
+        replace_file_atomic(staging, destination)
     finally:
         staging.unlink(missing_ok=True)
 
