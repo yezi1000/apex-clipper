@@ -886,7 +886,13 @@ class ReviewLibrary:
             )
         return ann_dict
 
-    def set_annotation_active(self, annotation_id: int, *, active: bool) -> dict[str, Any]:
+    def set_annotation_active(
+        self,
+        annotation_id: int,
+        *,
+        active: bool,
+        expected_revision: Optional[int] = None,
+    ) -> dict[str, Any]:
         """Soft undo/restore an annotation while preserving complete revision history."""
         now = _now_iso()
         action = "restore" if active else "undo"
@@ -897,6 +903,12 @@ class ReviewLibrary:
             ).fetchone()
             if row is None:
                 raise ValueError("标注不存在")
+            if expected_revision is not None:
+                exp_rev = int(expected_revision)
+                if exp_rev != int(row["revision"]):
+                    raise ValueError(
+                        f"标注已被其他会话更新（当前第 {row['revision']} 版，提交基准第 {exp_rev} 版），请刷新后重试"
+                    )
             new_rev = int(row["revision"]) + 1
             conn.execute(
                 "UPDATE review_annotations SET active=?, revision=?, updated_at=? WHERE id=?",

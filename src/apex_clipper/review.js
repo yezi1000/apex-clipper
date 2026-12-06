@@ -202,14 +202,12 @@ async function loadAssets(page = 1, { autoSelect = false } = {}) {
 
 async function loadVideoContext(videoId) {
   const reqId = ++videoCtxReqSeq;
-  if (!videoId) {
-    windows = [];
-    annotations = [];
-    renderWindows();
-    renderAnnotations();
-    renderVodTimeline();
-    return;
-  }
+  windows = [];
+  annotations = [];
+  renderWindows();
+  renderAnnotations();
+  renderVodTimeline();
+  if (!videoId) return;
   const [winRes, annRes] = await Promise.all([
     apiGet("/api/windows?video_id=" + videoId),
     apiGet("/api/annotations?video_id=" + videoId),
@@ -220,6 +218,14 @@ async function loadVideoContext(videoId) {
   renderWindows();
   renderAnnotations();
   renderVodTimeline();
+}
+
+async function syncVideoContext(videoId, prevVideo) {
+  if (prevVideo !== videoId) {
+    await loadVideoContext(videoId);
+  } else {
+    renderVodTimeline();
+  }
 }
 
 async function openFullVideoBrowse(videoId) {
@@ -478,13 +484,9 @@ async function select(m, autoplay = true) {
     m,
   );
   msg("");
-  if (prevVideo !== m.video_id) {
-    await loadVideoContext(m.video_id);
-  } else {
-    renderVodTimeline();
-  }
   renderQueue();
   renderButtons();
+  await syncVideoContext(m.video_id, prevVideo);
 }
 
 function renderQueue() {
@@ -557,8 +559,9 @@ function renderWindows() {
           sec(w.end) +
           "s · " +
           w.hint,
-        () => {
+        async () => {
           if (annDraft) closeAnnotatePanel();
+          const prevVideo = activeVideo;
           selected = null;
           editing = null;
           el("loopBounds").checked = true;
@@ -574,6 +577,7 @@ function renderWindows() {
           );
           renderQueue();
           renderButtons();
+          await syncVideoContext(w.video_id, prevVideo);
         },
       ),
     ),
@@ -587,8 +591,9 @@ function renderCutList() {
       const d = node("div", "");
       const t = btn(
         i + 1 + ". " + (it.record.hook_caption || it.record.category),
-        () => {
+        async () => {
           if (annDraft) closeAnnotatePanel();
+          const prevVideo = activeVideo;
           editing = { index: i, revision: p.revision };
           selected = null;
           el("loopBounds").checked = true;
@@ -600,6 +605,7 @@ function renderCutList() {
           );
           renderQueue();
           renderButtons();
+          await syncVideoContext(it.video_id, prevVideo);
         },
       );
       const itemScore =
@@ -1349,8 +1355,11 @@ click("annSave", () => saveAnnotation());
 click("annUndo", async () => {
   if (editingAnnId == null) return;
   const targetId = editingAnnId;
+  const targetRev = editingAnnRev;
   const draftToken = annDraft?.token ?? null;
-  await apiPost("annotate-undo", { id: targetId });
+  const undoBody = { id: targetId };
+  if (targetRev != null) undoBody.expected_revision = targetRev;
+  await apiPost("annotate-undo", undoBody);
   annotations = annotations.filter((a) => a.id !== targetId);
   if (annDraft && draftToken != null && annDraft.token === draftToken) {
     closeAnnotatePanel();

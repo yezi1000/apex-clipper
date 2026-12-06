@@ -14,10 +14,11 @@ from urllib.request import Request, urlopen
 from conftest import _generate_test_video, extract_js_function, read_review_js, require_node
 import pytest
 
-from apex_clipper import ffmpeg_utils
+from apex_clipper import export_ffmpeg, ffmpeg_utils
+from apex_clipper.beat_sync import plan_timeline
 from apex_clipper.config import AppConfig
 from apex_clipper.database import HighlightDatabase
-from apex_clipper.export_ffmpeg import archive_highlights
+from apex_clipper.export_ffmpeg import archive_highlights, export_montage_mp4
 from apex_clipper.ffmpeg_utils import compute_fast_file_hash, cut_clip, probe_video, validate_video_clip
 from apex_clipper.materials import upsert_review_asset_row
 from apex_clipper.review import ReviewLibrary
@@ -383,6 +384,240 @@ def test_d6_review_server_handles_overflow_and_db_busy_cleanly(tmp_path: Path, m
             urlopen(req)
         assert err_post_busy.value.code == 503
         assert "正忙" in json.loads(err_post_busy.value.read().decode("utf-8"))["error"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.slow
+def test_astra_p1_montage_too_short_despite_zero_exit_preserves_existing_file(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Astra P1: if final montage FFmpeg exits 0 with a noticeably shortened clip,
+    validation rejects the staging file and preserves the previously finished montage."""
+    cfg = AppConfig(base_dir=tmp_path)
+    cfg.export.video_encoder = "libx264"
+    vod = _generate_test_video(tmp_path / "src.mp4", duration_sec=12.0)
+
+    out_path = tmp_path / "final_montage.mp4"
+    _generate_test_video(out_path, duration_sec=8.0)
+    original_bytes = out_path.read_bytes()
+    assert validate_video_clip(out_path, expected_duration_sec=8.0)[0] is True
+
+    short_valid_mp4 = _generate_test_video(tmp_path / "short_valid.mp4", duration_sec=1.5)
+    recs = [
+        HighlightRecord(
+            id=1,
+            source_video=str(vod),
+            video_name=vod.name,
+            start_sec=1.0,
+            end_sec=5.0,
+            peak_moment_sec=3.0,
+            duration_sec=4.0,
+            score=8.5,
+            category="一梭子锁死",
+            knock_count=1,
+            hook_caption="片段1",
+        ),
+        HighlightRecord(
+            id=2,
+            source_video=str(vod),
+            video_name=vod.name,
+            start_sec=6.0,
+            end_sec=10.0,
+            peak_moment_sec=8.0,
+            duration_sec=4.0,
+            score=8.8,
+            category="灭队_残局",
+            knock_count=2,
+            hook_caption="片段2",
+        ),
+    ]
+    planned, _ = plan_timeline(recs, beat_grid=None, preserve_order=True)
+
+    real_run_ffmpeg = export_ffmpeg._run_ffmpeg
+
+    def silent_short_final_ffmpeg(cmd: list[str]) -> None:
+        target = Path(cmd[-1])
+        if target.parent == out_path.parent and ".tmp_" in target.name:
+            # Simulate FFmpeg returning exit code 0 but writing only 1.5s instead of 8.0s
+            target.write_bytes(short_valid_mp4.read_bytes())
+            return
+        real_run_ffmpeg(cmd)
+
+    monkeypatch.setattr(export_ffmpeg, "_run_ffmpeg", silent_short_final_ffmpeg)
+
+    with pytest.raises(RuntimeError, match="合集导出校验失败"):
+        export_montage_mp4(
+            planned,
+            out_path,
+            cfg,
+            bgm_path=None,
+            fps=30,
+            add_captions=False,
+        )
+
+    assert out_path.read_bytes() == original_bytes
+    assert validate_video_clip(out_path, expected_duration_sec=8.0)[0] is True
+    assert list(out_path.parent.glob(".*.tmp_*.mp4")) == []
+
+
+def test_astra_p2_cut_list_video_switch_clears_stale_context_and_loads_target() -> None:
+    """Astra P2: clicking a cross-match cut-list item for video B immediately clears video A's
+    windows/annotations while loading and populates video B's context once fetched."""
+    node_bin = require_node()
+    js_src = read_review_js()
+    load_ctx_fn = extract_js_function(js_src, "loadVideoContext")
+    sync_ctx_fn = extract_js_function(js_src, "syncVideoContext")
+    render_cut_fn = extract_js_function(js_src, "renderCutList")
+
+    script = (
+        """
+let activeVideo = 1, videoCtxReqSeq = 0, selected = "1:kill:5.000", editing = null, annDraft = null;
+let windows = [{ id: 101, video_id: 1 }], annotations = [{ id: 201, video_id: 1 }];
+const boot = { config: null };
+const clicks = [];
+const rendered = [];
+const el = () => ({
+  checked: false,
+  replaceChildren: (...kids) => { rendered.push(kids); },
+  append: (...kids) => { rendered.push(kids); },
+});
+const node = (tag, text) => ({ tag, text, append: (...c) => {} });
+const btn = (text, run) => { clicks.push({ text, run }); return { text, run }; };
+const proj = () => ({
+  id: 9,
+  revision: 3,
+  items: [{
+    video_id: 2,
+    key: "2:scene:12.000:8.000:16.000",
+    record: { start_sec: 8, peak_moment_sec: 12, end_sec: 16, duration_sec: 8, score: 8.5, category: "灭队", hook_caption: "B局灭队" },
+  }],
+});
+const scoreTier = () => "A";
+const videoName = (id) => "vod_" + id + ".mp4";
+const sec = (v) => Number(v).toFixed(2);
+const closeAnnotatePanel = () => { annDraft = null; };
+const renderQueue = () => {};
+const renderButtons = () => {};
+const renderWindows = () => {};
+const renderAnnotations = () => {};
+const renderVodTimeline = () => {};
+const renderExport = () => {};
+const focusRecord = (_rec, id) => { activeVideo = id; };
+const resolvers = {};
+function apiGet(path) {
+  return new Promise((resolve) => { resolvers[path] = resolve; });
+}
+"""
+        + load_ctx_fn
+        + "\n"
+        + sync_ctx_fn
+        + "\n"
+        + render_cut_fn
+        + """
+(async () => {
+  renderCutList();
+  const itemClick = clicks[0].run();
+  // Immediately after switching to video 2 (while HTTP fetch is still pending), video 1 context MUST be cleared!
+  const midFlight = { activeVideo, windows: [...windows], annotations: [...annotations] };
+  resolvers["/api/windows?video_id=2"]({ windows: [{ id: 102, video_id: 2 }] });
+  resolvers["/api/annotations?video_id=2"]({ annotations: [{ id: 202, video_id: 2 }] });
+  await itemClick;
+  const afterLoad = { activeVideo, windows: [...windows], annotations: [...annotations] };
+  console.log(JSON.stringify({ midFlight, afterLoad }));
+})();
+"""
+    )
+    out = subprocess.check_output([node_bin, "-e", script], text=True, encoding="utf-8")
+    res = json.loads(out)
+    assert res["midFlight"] == {"activeVideo": 2, "windows": [], "annotations": []}
+    assert res["afterLoad"] == {
+        "activeVideo": 2,
+        "windows": [{"id": 102, "video_id": 2}],
+        "annotations": [{"id": 202, "video_id": 2}],
+    }
+
+
+def test_astra_p2_undo_and_restore_enforce_expected_revision(tmp_path: Path) -> None:
+    """Astra P2: annotate-undo and annotate-restore enforce expected_revision inside the same
+    SQLite write transaction, and review.js annUndo sends expected_revision."""
+    js_src = read_review_js()
+    undo_snippet = js_src[js_src.index('click("annUndo"') : js_src.index("document.onkeydown")]
+    assert "expected_revision" in undo_snippet
+    assert "editingAnnRev" in undo_snippet
+
+    db = HighlightDatabase(tmp_path / "undo_lock.db")
+    vod = tmp_path / "vod.mp4"
+    vod.write_bytes(b"vod")
+    vid = db.upsert_video(
+        file_path=vod,
+        file_hash=compute_fast_file_hash(vod),
+        duration_sec=30.0,
+        width=640,
+        height=360,
+        fps=30.0,
+    )
+    lib = ReviewLibrary(db)
+    ann = lib.annotate(
+        {
+            "video_id": vid,
+            "source_time": 10.0,
+            "start": 8.0,
+            "peak": 10.0,
+            "end": 12.0,
+            "case_type": "missed_player_kill",
+            "expected_attribution": "player",
+            "expected_event_type": "knock",
+            "note": "rev1",
+        }
+    )
+    ann_id = ann["id"]
+
+    srv = make_server(lib, port=0)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{srv.server_port}"
+
+    def post_json(path: str, body: dict) -> dict:
+        req = Request(
+            base + path,
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Origin": base, "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    try:
+        # Tab A revises rev 1 -> rev 2
+        rev2 = post_json("/api/annotate-revise", {"id": ann_id, "note": "rev2_from_tab_A", "expected_revision": 1})
+        assert rev2["annotation"]["revision"] == 2
+
+        # Tab B attempts stale undo from rev 1 -> MUST fail 400 and keep Tab A's active rev 2 intact!
+        with pytest.raises(HTTPError) as err_undo:
+            post_json("/api/annotate-undo", {"id": ann_id, "expected_revision": 1})
+        assert err_undo.value.code == 400
+        assert "已被其他会话更新" in json.loads(err_undo.value.read().decode("utf-8"))["error"]
+        current_rows = lib.list_annotations(video_id=vid, include_inactive=True)
+        assert current_rows[0]["active"] is True
+        assert current_rows[0]["revision"] == 2
+        assert current_rows[0]["note"] == "rev2_from_tab_A"
+
+        # Matching expected_revision=2 succeeds -> active=False, revision=3
+        undone = post_json("/api/annotate-undo", {"id": ann_id, "expected_revision": 2})
+        assert undone["annotation"]["active"] is False
+        assert undone["annotation"]["revision"] == 3
+
+        # Stale restore with expected_revision=2 fails 400
+        with pytest.raises(HTTPError) as err_restore:
+            post_json("/api/annotate-restore", {"id": ann_id, "expected_revision": 2})
+        assert err_restore.value.code == 400
+
+        # Matching expected_revision=3 restores cleanly -> active=True, revision=4
+        restored = post_json("/api/annotate-restore", {"id": ann_id, "expected_revision": 3})
+        assert restored["annotation"]["active"] is True
+        assert restored["annotation"]["revision"] == 4
     finally:
         srv.shutdown()
         srv.server_close()

@@ -65,11 +65,19 @@ def make_server(library, port=0, config=None):
                     self.reply(200, {"value": ann["id"], "annotation": ann})
                     return
                 if op == "annotate-undo":
-                    ann = library.set_annotation_active(int(data["id"]), active=False)
+                    ann = library.set_annotation_active(
+                        int(data["id"]),
+                        active=False,
+                        expected_revision=data.get("expected_revision"),
+                    )
                     self.reply(200, {"value": ann["id"], "annotation": ann})
                     return
                 if op == "annotate-restore":
-                    ann = library.set_annotation_active(int(data["id"]), active=True)
+                    ann = library.set_annotation_active(
+                        int(data["id"]),
+                        active=True,
+                        expected_revision=data.get("expected_revision"),
+                    )
                     self.reply(200, {"value": ann["id"], "annotation": ann})
                     return
                 result = library.change_detail(op, data)

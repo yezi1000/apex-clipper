@@ -65,7 +65,12 @@ def _run_ffmpeg(cmd: list[str]) -> None:
         raise RuntimeError(f"FFmpeg 渲染失败:\n{tail}")
 
 
-def _run_ffmpeg_atomic(cmd_without_output: list[str], destination: Path) -> None:
+def _run_ffmpeg_atomic(
+    cmd_without_output: list[str],
+    destination: Path,
+    *,
+    expected_duration_sec: Optional[float] = None,
+) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
         dir=destination.parent,
@@ -76,6 +81,13 @@ def _run_ffmpeg_atomic(cmd_without_output: list[str], destination: Path) -> None
         staging = Path(tmp.name)
     try:
         _run_ffmpeg([*cmd_without_output, str(staging)])
+        ok, reason = validate_video_clip(
+            staging,
+            expected_duration_sec=expected_duration_sec,
+            min_duration_ratio=0.90,
+        )
+        if not ok:
+            raise RuntimeError(f"合集导出校验失败 ({destination.name}): {reason}")
         staging.replace(destination)
     finally:
         staging.unlink(missing_ok=True)
@@ -315,6 +327,7 @@ def export_montage_mp4(
         concat_txt = tmp_dir / "concat.txt"
         lines = [f"file '{p.as_posix()}'" for p in seg_paths]
         concat_txt.write_text("\n".join(lines), encoding="utf-8")
+        total_dur = planned_clips[-1].timeline_end_sec
 
         if bgm_path is None:
             log("正在无损拼接最终 MP4...")
@@ -336,6 +349,7 @@ def export_montage_mp4(
                     "+faststart",
                 ],
                 out,
+                expected_duration_sec=total_dur,
             )
             return out
 
@@ -359,7 +373,6 @@ def export_montage_mp4(
             ]
         )
 
-        total_dur = planned_clips[-1].timeline_end_sec
         peak_times = [c.timeline_peak_sec for c in planned_clips]
         if config.export.duck_bgm_on_peak:
             vol_expr = _build_bgm_duck_expr(
@@ -408,5 +421,6 @@ def export_montage_mp4(
                 "+faststart",
             ],
             out,
+            expected_duration_sec=total_dur,
         )
         return out

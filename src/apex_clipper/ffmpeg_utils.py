@@ -266,6 +266,7 @@ def validate_video_clip(
     video_path: str | Path,
     *,
     expected_duration_sec: Optional[float] = None,
+    min_duration_ratio: float = 0.75,
 ) -> tuple[bool, str]:
     """Verify that a video clip exists, probes cleanly, demuxes without corruption, and has a reasonable duration."""
     path = Path(video_path)
@@ -298,7 +299,7 @@ def validate_video_clip(
         return False, f"码流完整性校验失败: {tail[0]}"
 
     if expected_duration_sec is not None and expected_duration_sec > 0:
-        min_dur = max(0.4, min(expected_duration_sec * 0.75, expected_duration_sec - 0.5))
+        min_dur = max(0.4, min(expected_duration_sec * min_duration_ratio, expected_duration_sec - 0.5))
         max_dur = max(expected_duration_sec * 2.5, expected_duration_sec + 15.0)
         if meta.duration_sec < min_dur:
             return False, f"片长过短 ({meta.duration_sec:.2f}s < 预期最低 {min_dur:.2f}s)"
