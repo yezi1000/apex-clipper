@@ -1,4 +1,10 @@
-"""Local review application. Only registered source videos can be streamed."""
+"""Interactive local review desk server backed by SQLite (primary curation UI).
+
+Unlike ``dashboard.py`` (which writes a static, read-only offline HTML snapshot
+to ``output/index.html``), this server provides live pagination, attribution
+confirmation, bad-case annotations, cut-list authoring, and authenticated local
+source-video streaming. Only registered source videos can be streamed.
+"""
 
 import json
 import mimetypes
@@ -59,17 +65,27 @@ def make_server(library, port=0, config=None):
                     self.reply(200, {"value": ann["id"], "annotation": ann})
                     return
                 if op == "annotate-undo":
-                    ann = library.set_annotation_active(int(data["id"]), active=False)
+                    ann = library.set_annotation_active(
+                        int(data["id"]),
+                        active=False,
+                        expected_revision=data.get("expected_revision"),
+                    )
                     self.reply(200, {"value": ann["id"], "annotation": ann})
                     return
                 if op == "annotate-restore":
-                    ann = library.set_annotation_active(int(data["id"]), active=True)
+                    ann = library.set_annotation_active(
+                        int(data["id"]),
+                        active=True,
+                        expected_revision=data.get("expected_revision"),
+                    )
                     self.reply(200, {"value": ann["id"], "annotation": ann})
                     return
                 result = library.change_detail(op, data)
                 self.reply(200, result)
-            except (KeyError, TypeError, ValueError, sqlite3.IntegrityError) as exc:
+            except (KeyError, TypeError, ValueError, OverflowError, sqlite3.IntegrityError) as exc:
                 self.reply(400, {"error": str(exc)})
+            except sqlite3.OperationalError as exc:
+                self.reply(503, {"error": f"数据库正忙，请稍后重试 ({exc})"})
 
         def do_GET(self):
             if not self.authorized():
@@ -93,14 +109,23 @@ def make_server(library, port=0, config=None):
                     Path(__file__).with_name("review.html").read_bytes(),
                     "text/html; charset=utf-8",
                 )
-            elif url.path == "/api/bootstrap":
+            elif url.path == "/review.js":
                 self.reply(
                     200,
-                    dict(
-                        library.bootstrap(),
-                        config=str(config.resolve()) if config else None,
-                    ),
+                    Path(__file__).with_name("review.js").read_bytes(),
+                    "application/javascript; charset=utf-8",
                 )
+            elif url.path == "/api/bootstrap":
+                try:
+                    self.reply(
+                        200,
+                        dict(
+                            library.bootstrap(),
+                            config=str(config.resolve()) if config else None,
+                        ),
+                    )
+                except sqlite3.OperationalError as exc:
+                    self.reply(503, {"error": f"数据库正忙，请稍后重试 ({exc})"})
             elif url.path == "/api/assets":
                 try:
                     payload = library.query_assets(
@@ -114,16 +139,20 @@ def make_server(library, port=0, config=None):
                         page_size=q_int("page_size", 50) or 50,
                     )
                     self.reply(200, payload)
-                except ValueError as exc:
+                except (ValueError, OverflowError) as exc:
                     self.reply(400, {"error": str(exc)})
+                except sqlite3.OperationalError as exc:
+                    self.reply(503, {"error": f"数据库正忙，请稍后重试 ({exc})"})
             elif url.path == "/api/windows":
                 try:
                     self.reply(
                         200,
                         {"windows": library.query_windows(video_id=q_int("video_id", None))},
                     )
-                except ValueError as exc:
+                except (ValueError, OverflowError) as exc:
                     self.reply(400, {"error": str(exc)})
+                except sqlite3.OperationalError as exc:
+                    self.reply(503, {"error": f"数据库正忙，请稍后重试 ({exc})"})
             elif url.path == "/api/annotations":
                 try:
                     include_inactive = q_first("include_inactive", "0") in {"1", "true"}
@@ -132,19 +161,31 @@ def make_server(library, port=0, config=None):
                         include_inactive=include_inactive,
                     )
                     self.reply(200, {"annotations": anns})
-                except ValueError as exc:
+                except (ValueError, OverflowError) as exc:
                     self.reply(400, {"error": str(exc)})
+                except sqlite3.OperationalError as exc:
+                    self.reply(503, {"error": f"数据库正忙，请稍后重试 ({exc})"})
             elif match := re.fullmatch(r"/api/annotations/(\d+)/history", url.path):
-                self.reply(
-                    200,
-                    {"history": library.get_annotation_history(int(match[1]))},
-                )
+                try:
+                    self.reply(
+                        200,
+                        {"history": library.get_annotation_history(int(match[1]))},
+                    )
+                except (ValueError, OverflowError) as exc:
+                    self.reply(400, {"error": str(exc)})
+                except sqlite3.OperationalError as exc:
+                    self.reply(503, {"error": f"数据库正忙，请稍后重试 ({exc})"})
             elif match := re.fullmatch(r"/api/lists/(\d+)", url.path):
-                cut_list = library.get_cut_list(int(match[1]))
-                if cut_list is None:
-                    self.reply(404, {"error": "剪辑单不存在"})
-                else:
-                    self.reply(200, {"list": cut_list})
+                try:
+                    cut_list = library.get_cut_list(int(match[1]))
+                    if cut_list is None:
+                        self.reply(404, {"error": "剪辑单不存在"})
+                    else:
+                        self.reply(200, {"list": cut_list})
+                except (ValueError, OverflowError) as exc:
+                    self.reply(400, {"error": str(exc)})
+                except sqlite3.OperationalError as exc:
+                    self.reply(503, {"error": f"数据库正忙，请稍后重试 ({exc})"})
             elif url.path == "/api/state":
                 self.reply(
                     200,

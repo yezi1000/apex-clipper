@@ -13,7 +13,6 @@ from .ffmpeg_utils import compute_fast_file_hash
 from .materials import (
     build_kill_asset,
     row_to_review_asset,
-    sync_video_assets_conn,
     upsert_review_asset_row,
 )
 from .schemas import HighlightRecord
@@ -267,16 +266,16 @@ class ReviewLibrary:
         if sort == "aim":
             return (
                 "(-(a.is_one_clip + CASE WHEN a.headshot_count > 0 THEN 1 ELSE 0 END) * 1000 "
-                "- a.knock_count) ASC, a.video_id ASC, a.peak_moment_sec ASC"
+                "- a.knock_count) ASC, a.video_id ASC, a.peak_moment_sec ASC, a.key ASC"
             )
         if sort == "clutch":
             return (
                 "-(a.is_clutch * 100 + a.is_squad_wipe * 10 + a.is_shield_swap) ASC, "
-                "a.video_id ASC, a.peak_moment_sec ASC"
+                "a.video_id ASC, a.peak_moment_sec ASC, a.key ASC"
             )
         if sort == "score":
-            return "a.score DESC, a.video_id ASC, a.peak_moment_sec ASC"
-        return "a.video_id ASC, a.peak_moment_sec ASC"
+            return "a.score DESC, a.video_id ASC, a.peak_moment_sec ASC, a.key ASC"
+        return "a.video_id ASC, a.peak_moment_sec ASC, a.key ASC"
 
     def bootstrap(self) -> dict[str, Any]:
         """Lightweight initial payload for the review desk (no full-asset transfer)."""
@@ -452,7 +451,7 @@ class ReviewLibrary:
                           AND is_valid_scene = 1 AND (conflict = 0 OR confirmed = 1)
                           AND score >= ?
                           AND status != 'rejected'
-                        ORDER BY score DESC, video_id ASC, peak_moment_sec ASC
+                        ORDER BY score DESC, video_id ASC, peak_moment_sec ASC, key ASC
                         LIMIT 12
                         """,
                         (self.threshold,),
@@ -816,6 +815,12 @@ class ReviewLibrary:
             ).fetchone()
             if row is None:
                 raise ValueError("标注不存在")
+            if "expected_revision" in data and data["expected_revision"] is not None:
+                exp_rev = int(data["expected_revision"])
+                if exp_rev != int(row["revision"]):
+                    raise ValueError(
+                        f"标注已被其他会话更新（当前第 {row['revision']} 版，提交基准第 {exp_rev} 版），请刷新后重试"
+                    )
             duration = float(row["end_sec"]) + 10000.0
             if row["video_id"] is not None:
                 v_row = conn.execute(
@@ -881,7 +886,13 @@ class ReviewLibrary:
             )
         return ann_dict
 
-    def set_annotation_active(self, annotation_id: int, *, active: bool) -> dict[str, Any]:
+    def set_annotation_active(
+        self,
+        annotation_id: int,
+        *,
+        active: bool,
+        expected_revision: Optional[int] = None,
+    ) -> dict[str, Any]:
         """Soft undo/restore an annotation while preserving complete revision history."""
         now = _now_iso()
         action = "restore" if active else "undo"
@@ -892,6 +903,12 @@ class ReviewLibrary:
             ).fetchone()
             if row is None:
                 raise ValueError("标注不存在")
+            if expected_revision is not None:
+                exp_rev = int(expected_revision)
+                if exp_rev != int(row["revision"]):
+                    raise ValueError(
+                        f"标注已被其他会话更新（当前第 {row['revision']} 版，提交基准第 {exp_rev} 版），请刷新后重试"
+                    )
             new_rev = int(row["revision"]) + 1
             conn.execute(
                 "UPDATE review_annotations SET active=?, revision=?, updated_at=? WHERE id=?",

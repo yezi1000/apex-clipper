@@ -9,82 +9,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
-from .materials import REVIEW_SCHEMA, migrate_review_assets_if_needed, sync_video_assets_conn
+from .materials import migrate_review_assets_if_needed, sync_video_assets_conn
 from .pricing import TokenUsage
 from .review import migrate_missed_annotations
+from .schema import (
+    REVIEW_SCHEMA as REVIEW_SCHEMA,
+    SCHEMA_SQL as SCHEMA_SQL,
+    SOURCE_TABLE as SOURCE_TABLE,
+    apply_schema_and_column_migrations,
+)
 from .schemas import HighlightRecord, KillEvent
-
-
-SOURCE_TABLE = """
-CREATE TABLE IF NOT EXISTS source_videos (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    file_path TEXT UNIQUE,
-    file_name TEXT NOT NULL,
-    file_hash TEXT NOT NULL,
-    duration_sec REAL NOT NULL,
-    width INTEGER NOT NULL,
-    height INTEGER NOT NULL,
-    fps REAL NOT NULL,
-    scanned_at TEXT NOT NULL,
-    highlight_count INTEGER NOT NULL DEFAULT 0,
-    scan_complete INTEGER NOT NULL DEFAULT 0
-);
-"""
-
-SCHEMA_SQL = SOURCE_TABLE + """
-
-CREATE TABLE IF NOT EXISTS highlights (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    video_id INTEGER NOT NULL,
-    source_video TEXT NOT NULL,
-    video_name TEXT NOT NULL,
-    start_sec REAL NOT NULL,
-    end_sec REAL NOT NULL,
-    peak_moment_sec REAL NOT NULL,
-    duration_sec REAL NOT NULL,
-    score REAL NOT NULL,
-    category TEXT NOT NULL,
-    knock_count INTEGER NOT NULL DEFAULT 0,
-    headshot_count INTEGER NOT NULL DEFAULT 0,
-    is_squad_wipe INTEGER NOT NULL DEFAULT 0,
-    is_clutch INTEGER NOT NULL DEFAULT 0,
-    is_shield_swap INTEGER NOT NULL DEFAULT 0,
-    has_movement_tech INTEGER NOT NULL DEFAULT 0,
-    legend TEXT NOT NULL DEFAULT '未知',
-    weapons_json TEXT NOT NULL DEFAULT '[]',
-    tags_json TEXT NOT NULL DEFAULT '[]',
-    hook_caption TEXT NOT NULL DEFAULT '',
-    reason TEXT NOT NULL DEFAULT '',
-    kills_json TEXT NOT NULL DEFAULT '[]',
-    archive_path TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    FOREIGN KEY(video_id) REFERENCES source_videos(id) ON DELETE CASCADE
-);
-
-CREATE INDEX IF NOT EXISTS idx_highlights_score ON highlights(score DESC);
-CREATE INDEX IF NOT EXISTS idx_highlights_category ON highlights(category);
-CREATE INDEX IF NOT EXISTS idx_highlights_video ON highlights(video_id);
-
-CREATE TABLE IF NOT EXISTS scan_usage (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    video_id INTEGER,
-    video_name TEXT NOT NULL,
-    stage TEXT NOT NULL,
-    model TEXT NOT NULL,
-    input_tokens INTEGER NOT NULL DEFAULT 0,
-    cached_tokens INTEGER NOT NULL DEFAULT 0,
-    tool_use_tokens INTEGER NOT NULL DEFAULT 0,
-    output_tokens INTEGER NOT NULL DEFAULT 0,
-    thought_tokens INTEGER NOT NULL DEFAULT 0,
-    total_tokens INTEGER NOT NULL DEFAULT 0,
-    cost_usd REAL NOT NULL DEFAULT 0.0,
-    cost_cny REAL NOT NULL DEFAULT 0.0,
-    response_status TEXT NOT NULL DEFAULT 'unknown',
-    recorded_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_scan_usage_video ON scan_usage(video_id);
-"""
 
 
 def _utc_now_iso() -> str:
@@ -114,46 +48,7 @@ class HighlightDatabase:
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
-            conn.execute("PRAGMA journal_mode = WAL;")
-            conn.executescript(SCHEMA_SQL + REVIEW_SCHEMA)
-            # SQLite requires a table rebuild to make the legacy unique path nullable.
-            conn.execute("PRAGMA foreign_keys = OFF")
-            conn.execute("BEGIN IMMEDIATE")
-            columns = [row["name"] for row in conn.execute("PRAGMA table_info(source_videos)")]
-            if "scan_complete" not in columns:
-                conn.execute(SOURCE_TABLE.replace("source_videos", "new_source_videos"))
-                fields = ", ".join(columns)
-                conn.execute(
-                    f"INSERT INTO new_source_videos ({fields}, scan_complete) "
-                    f"SELECT {fields}, highlight_count > 0 FROM source_videos"
-                )
-                conn.execute("DROP TABLE source_videos")
-                conn.execute("ALTER TABLE new_source_videos RENAME TO source_videos")
-            if "response_status" not in {r["name"] for r in conn.execute("PRAGMA table_info(scan_usage)")}:
-                conn.execute("ALTER TABLE scan_usage ADD COLUMN response_status TEXT NOT NULL DEFAULT 'unknown'")
-            rw_cols = {r["name"] for r in conn.execute("PRAGMA table_info(review_windows)")}
-            for col_name, col_ddl in (
-                ("source_strategy", "TEXT NOT NULL DEFAULT ''"),
-                ("coarse_run_id", "TEXT NOT NULL DEFAULT ''"),
-                ("raw_result", "TEXT"),
-                ("rule_result", "TEXT"),
-                ("model", "TEXT NOT NULL DEFAULT ''"),
-                ("prompt_version", "TEXT NOT NULL DEFAULT ''"),
-                ("schema_version", "TEXT NOT NULL DEFAULT ''"),
-                ("rule_version", "TEXT NOT NULL DEFAULT ''"),
-                ("analyzed_at", "TEXT NOT NULL DEFAULT ''"),
-            ):
-                if col_name not in rw_cols:
-                    conn.execute(f"ALTER TABLE review_windows ADD COLUMN {col_name} {col_ddl}")
-            up_cols = {r["name"] for r in conn.execute("PRAGMA table_info(scan_uploads)")}
-            if "scan_run_id" not in up_cols:
-                conn.execute("ALTER TABLE scan_uploads ADD COLUMN scan_run_id TEXT NOT NULL DEFAULT ''")
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_scan_uploads_run ON scan_uploads(file_hash, scan_run_id, stage)"
-            )
-            ann_cols = {r["name"] for r in conn.execute("PRAGMA table_info(review_annotations)")}
-            if "window_hint" not in ann_cols:
-                conn.execute("ALTER TABLE review_annotations ADD COLUMN window_hint TEXT NOT NULL DEFAULT ''")
+            apply_schema_and_column_migrations(conn)
             migrate_review_assets_if_needed(conn, failures_out=self.migration_failures)
             migrate_missed_annotations(conn)
 

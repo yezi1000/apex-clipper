@@ -512,7 +512,7 @@ def cmd_dashboard(
     config: Optional[Path] = typer.Option(None, "--config", "-c"),
     open_browser: bool = typer.Option(False, "--open", help="生成后直接在默认浏览器打开"),
 ) -> None:
-    """生成本地 HTML 可视化高光筛选看板。"""
+    """生成静态离线 HTML 快照看板（只读浏览已入库高光，免启服务；交互审片请用 review）。"""
     cfg = load_config(config)
     db = _open_db(cfg)
     dash = generate_dashboard(db, cfg.resolve_path(cfg.library.dashboard_path))
@@ -544,7 +544,7 @@ def cmd_review(sources: Optional[list[Path]] = typer.Argument(None, help="可选
                config: Optional[Path] = typer.Option(None, "--config", "-c"),
                port: int = typer.Option(0, min=0, max=65535),
                open_browser: bool = typer.Option(True, "--open/--no-open")) -> None:
-    """打开本地审片台，审核素材、手动补片及编排跨录像剪辑单。"""
+    """打开交互式本地审片台（主工作台：逐杀/整波审核、归属复核、bad case 标注与跨局剪辑单）。"""
     cfg = load_config(config)
     db = _open_db(cfg)
     for source in dict.fromkeys(v for p in sources or [] for v in discover_videos(p)):
@@ -759,13 +759,21 @@ def cmd_replay_cases(
         raise typer.BadParameter("--mode 仅支持 rules / api / bridge")
 
     s = report["summary"]
+    uncertain_rem = sum(1 for r in report.get("results", []) if r.get("uncertain_remaining"))
+    manual_notes: list[str] = []
+    if uncertain_rem:
+        manual_notes.append(f"{uncertain_rem} 条仍保留待确认 (uncertain) 候选事件")
+    if s.get("manual_review", 0):
+        manual_notes.append(f"{s['manual_review']} 条无自动约束需人工复核")
+    extra_note = f"\n[dim]注：{'；'.join(manual_notes)}。[/dim]" if manual_notes else ""
     console.print(
         Panel.fit(
             f"回放模式: [cyan]{report['mode']}[/cyan]\n"
             f"修复 (fixed): [bold green]{s['fixed']}[/bold green] | "
             f"回退 (regressed): [bold red]{s['regressed']}[/bold red] | "
             f"保持通过: {s['still_passing']} | 仍未通过: [yellow]{s['still_failing']}[/yellow] | "
-            f"人工待判: [magenta]{s.get('manual_review', 0)}[/magenta] | 跳过: {s['skipped']}",
+            f"人工待判: [magenta]{s.get('manual_review', 0)}[/magenta] | 跳过: {s['skipped']}"
+            f"{extra_note}",
             title="Bad Case 定向回放报告",
         )
     )

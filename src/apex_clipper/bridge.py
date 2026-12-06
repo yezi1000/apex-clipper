@@ -25,7 +25,7 @@ from .prompts import (
     build_coarse_user_prompt,
     build_fine_user_prompt,
 )
-from .scanner import merge_candidate_intervals
+from .intervals import merge_candidate_intervals
 from .schemas import (
     CoarseScanResult,
     FINE_SCHEMA_VERSION,

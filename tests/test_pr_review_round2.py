@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import re
-import shutil
 import subprocess
 from types import SimpleNamespace
 
+from conftest import (
+    _extract_js_function,
+    _FakeFilesAPI,
+    _generate_test_video,
+    _make_hybrid_signal_video,
+    read_review_js,
+    require_node,
+)
 import pytest
-from test_pr_review_fixes import _make_hybrid_signal_video
-from test_scanner_mock import _FakeFilesAPI, _generate_test_video
 from typer.testing import CliRunner
 
 from apex_clipper.bad_cases import (
@@ -27,29 +31,13 @@ from apex_clipper.database import HighlightDatabase
 from apex_clipper.ffmpeg_utils import compute_fast_file_hash, probe_video
 from apex_clipper.gemini_client import GeminiVideoAnalyzer
 from apex_clipper.hybrid_coarse import benchmark_local_hybrid_against_db
+from apex_clipper.intervals import MergedInterval
 from apex_clipper.materials import record_coarse_batch, save_analysis, store_windows
 from apex_clipper.review import ReviewLibrary
-from apex_clipper.scanner import MergedInterval
 from apex_clipper.schemas import FineScanResult, HudCheck, ObservedKill
 
 
-def _extract_js_function(html: str, name: str) -> str:
-    """Extract a top-level JS function block from review.html by brace matching."""
-    m = re.search(rf"function\s+{re.escape(name)}\s*\([^)]*\)\s*\{{", html)
-    assert m is not None, f"JS function {name} not found in review.html"
-    start = m.start()
-    depth = 0
-    for idx in range(m.end() - 1, len(html)):
-        ch = html[idx]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return html[start : idx + 1]
-    raise AssertionError(f"Unclosed JS function {name}")
-
-
+@pytest.mark.slow
 def test_r2_p1_upgrade_from_8710106_backfills_elimination_event_type(tmp_path: Path) -> None:
     """Round-2 #1 [P1]: Opening a v1 (8710106) DB must backfill kill event_type='elimination'
     instead of leaving it blank and letting the frontend infer 'knock' from knock_count=1."""
@@ -152,14 +140,15 @@ def test_r2_p1_upgrade_from_8710106_backfills_elimination_event_type(tmp_path: P
     assert ann["expected_attribution"] == "player"
 
 
+@pytest.mark.slow
 def test_r2_p1_single_kill_scene_confirmation_uses_kill_time_not_scene_peak(tmp_path: Path) -> None:
     """Round-2 #2 [P1]: Confirming a single-kill scene (15s elimination, 21s scene peak_moment)
     must save peak_sec=15.0 (NOT 21.0) so replay within 2s tolerance passes."""
-    html = (Path(__file__).resolve().parents[1] / "src" / "apex_clipper" / "review.html").read_text(encoding="utf-8")
-    assert "applyPeakWithSafeBounds(spec.peakSec)" in html
-    assert "kills[0].time_sec" in html
+    js_src = read_review_js()
+    assert "applyPeakWithSafeBounds(spec.peakSec)" in js_src
+    assert "kills[0].time_sec" in js_src
 
-    # Execute the actual JS inferCandidateModelSpec from review.html via Node.js when available
+    # Execute the actual JS inferCandidateModelSpec from review.js via Node.js when available
     scene_asset = {
         "key": "scene:1:10-25",
         "kind": "scene",
@@ -179,10 +168,8 @@ def test_r2_p1_single_kill_scene_confirmation_uses_kill_time_not_scene_peak(tmp_
             ],
         },
     }
-    node_bin = shutil.which("node")
-    if not node_bin:
-        pytest.skip("Node.js not available")
-    fn_src = _extract_js_function(html, "inferCandidateModelSpec")
+    node_bin = require_node()
+    fn_src = _extract_js_function(js_src, "inferCandidateModelSpec")
     js_script = (
         fn_src
         + "\nconst res = inferCandidateModelSpec("
@@ -241,6 +228,7 @@ def test_r2_p1_single_kill_scene_confirmation_uses_kill_time_not_scene_peak(tmp_
     assert check["passed"] is True
 
 
+@pytest.mark.slow
 def test_r2_p1_missing_source_video_returns_inconclusive_in_eval_coarse_and_cli(tmp_path: Path) -> None:
     """Round-2 #3 [P1]: When the only benchmark video is missing on disk, eval-coarse --run-fine
     must return recommended_default='inconclusive' (NOT 'hybrid' / 100% saving) and report skipped count."""
@@ -308,6 +296,7 @@ def test_r2_p1_missing_source_video_returns_inconclusive_in_eval_coarse_and_cli(
     assert "已跳过样本: 1" in res.output
 
 
+@pytest.mark.slow
 def test_r2_p2_cloud_baseline_excludes_manual_and_hybrid_windows(tmp_path: Path) -> None:
     """Round-2 #4 [P2]: Cloud baseline must exclude manual windows, skip hybrid-only videos with a warning,
     and retain the cloud coarse batch snapshot even after a subsequent hybrid scan."""
@@ -403,6 +392,7 @@ def test_r2_p2_cloud_baseline_excludes_manual_and_hybrid_windows(tmp_path: Path)
     assert rep_clean["hybrid"]["window_coverage_rate"] == 1.0
 
 
+@pytest.mark.slow
 def test_r2_p2_upload_traffic_scoped_to_evaluated_scan_batch_not_summed_across_rescans(tmp_path: Path) -> None:
     """Round-2 #5 [P2]: Rescanning a video with different window proxies (old 12 MiB, new 9 MiB)
     must report 9 MiB for the evaluated batch (NOT 21 MiB), and untagged legacy uploads must be 'estimated'."""
@@ -553,6 +543,7 @@ def test_r2_p2_upload_traffic_scoped_to_evaluated_scan_batch_not_summed_across_r
     assert rep_batch["cloud"]["upload_breakdown"]["pending_fine_estimated_mb"] == 0.0
 
 
+@pytest.mark.slow
 def test_r2_p2_eval_coarse_passes_custom_proxy_params_and_records_them(tmp_path: Path) -> None:
     """Round-2 #6 [P2]: Custom fine_pad_before_sec / fine_pad_after_sec / merge_gap_sec from AppConfig
     must be passed to propose_hybrid_candidates and recorded in report['hybrid_params']."""
@@ -612,6 +603,7 @@ def test_r2_p2_eval_coarse_passes_custom_proxy_params_and_records_them(tmp_path:
     assert rep_tight["hybrid"]["uploaded_mb"] < rep_wide["hybrid"]["uploaded_mb"]
 
 
+@pytest.mark.slow
 def test_r2_p2_bridge_manifest_reuses_exported_clip_when_full_vod_deleted_and_checks_clip_hash(
     tmp_path: Path, monkeypatch
 ) -> None:
