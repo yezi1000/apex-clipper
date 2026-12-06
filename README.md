@@ -2,7 +2,7 @@
 
 > **把几十分钟的整局《Apex 英雄》完整录像，自动变成结构化高光素材库、原生剪映草稿与 BGM 卡点高燃集锦。**
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Gemini Interactions API](https://img.shields.io/badge/Gemini-Interactions%20API-red.svg)](https://ai.google.dev/)
 [![JianYing Draft](https://img.shields.io/badge/Export-JianYing%20%2B%20FFmpeg-orange.svg)](https://github.com/GuanYixuan/pyJianYingDraft)
@@ -124,7 +124,7 @@ apex-clipper eval-coarse data/bad_cases.json --run-fine -o data/eval_coarse.json
 ## 快速开始
 
 ### 前置依赖
-* **Python 3.10+**（已实测兼容至 Python 3.14）
+* **Python 3.11+**（已实测兼容至 Python 3.14）
 * **FFmpeg & FFprobe**（需加入系统 `PATH`；Windows 可执行 `winget install Gyan.FFmpeg` 或 `winget install yt-dlp.FFmpeg`）
 * （可选）**剪映专业版 / CapCut**（用于打开生成的原生草稿）
 
@@ -351,7 +351,7 @@ apex-clipper/
 ## 开发与测试指南
 
 ### 环境依赖
-- **Python 3.10+**，安装开发依赖：`pip install -e ".[dev]"`（含 `pytest`、`ruff`、`mypy`）。
+- **Python 3.11+**，安装开发依赖：`pip install -e ".[dev]"`（含 `pytest`、`ruff`、`mypy`）。
 - **FFmpeg & FFprobe**（需在 `PATH` 中）：运行端到端媒体合成、代理切分、混合粗扫与导出测试所需。
 - **Node.js 18+**（需在 `PATH` 中）：用于校验 `review.js` 语法并执行前端交互回归测试；若本地未安装 Node.js，相关前端用例会自动 `pytest.skip`，不会伪造通过。
 
