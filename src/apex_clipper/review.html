@@ -357,6 +357,143 @@
       gap: 6px;
       margin: 8px 0;
     }
+    .export-box {
+      margin-top: 12px;
+      padding: 10px;
+      background: #171c22;
+      border: 1px solid #343c47;
+      border-radius: 8px;
+    }
+    .export-box[hidden],
+    #exportJobsWrap[hidden],
+    .modal-backdrop[hidden] {
+      display: none;
+    }
+    .export-box input[type="text"],
+    .export-box input:not([type]) {
+      flex: 1;
+      min-width: 120px;
+    }
+    #expStatus {
+      color: #f3b477;
+      min-height: 1.2em;
+      margin-top: 4px;
+    }
+    #expBgmInfo {
+      color: #7dd3fc;
+      margin-top: 2px;
+    }
+    .job-card {
+      padding: 9px 10px;
+      border: 1px solid #343c47;
+      border-radius: 7px;
+      margin-top: 8px;
+      background: #171c22;
+    }
+    .job-card.running {
+      border-color: #38bdf8;
+    }
+    .job-card.succeeded {
+      border-color: #22c55e;
+    }
+    .job-card.failed {
+      border-color: #ef4444;
+    }
+    .job-card.cancelled {
+      border-color: #64748b;
+    }
+    .job-badge {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 700;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .job-badge.queued {
+      background: #475569;
+      color: #e2e8f0;
+    }
+    .job-badge.running {
+      background: #0369a1;
+      color: #e0f2fe;
+    }
+    .job-badge.succeeded {
+      background: #15803d;
+      color: #dcfce7;
+    }
+    .job-badge.failed {
+      background: #b91c1c;
+      color: #fee2e2;
+    }
+    .job-badge.cancelled {
+      background: #3f4752;
+      color: #cbd5e1;
+    }
+    .progress-track {
+      height: 8px;
+      background: #27303a;
+      border-radius: 999px;
+      overflow: hidden;
+      margin: 6px 0 4px;
+    }
+    .progress-fill {
+      height: 100%;
+      background: linear-gradient(90deg, #38bdf8, #edb37b);
+      border-radius: 999px;
+      transition: width 0.25s ease;
+    }
+    .job-card.succeeded .progress-fill {
+      background: #22c55e;
+    }
+    .job-card.failed .progress-fill {
+      background: #ef4444;
+    }
+    .job-err {
+      color: #fca5a5;
+      margin-top: 4px;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .job-logs {
+      margin-top: 6px;
+      padding-top: 6px;
+      border-top: 1px solid #2b333d;
+    }
+    .job-logs pre {
+      margin: 6px 0 0;
+      padding: 6px 8px;
+      background: #101419;
+      border-radius: 4px;
+      font: 12px/1.4 Consolas, monospace;
+      color: #cbd5e1;
+      max-height: 140px;
+      overflow: auto;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(8, 10, 12, 0.8);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      z-index: 50;
+    }
+    .modal-dialog {
+      width: min(920px, 94vw);
+      background: #151a20;
+      border: 1px solid #404850;
+      border-radius: 10px;
+      padding: 14px;
+    }
+    .modal-dialog video {
+      margin: 10px 0 6px;
+      max-height: 70vh;
+    }
     @media (max-width: 960px) {
       main {
         grid-template-columns: minmax(200px, 1fr) 2fr;
@@ -559,9 +696,96 @@
         ><button id="top">用推荐前 12 条新建</button>
       </div>
       <div id="items"></div>
-      <div id="export"></div>
+      <div id="export" class="export-box" hidden>
+        <div class="card-head">
+          <h3>一键导出</h3>
+          <small id="expClipSummary"></small>
+        </div>
+        <div class="row">
+          <label
+            >画幅
+            <select id="expAspect" aria-label="导出画幅">
+              <option value="16:9">16:9 横屏</option>
+              <option value="9:16">9:16 竖屏</option>
+            </select></label
+          >
+          <label
+            >帧率
+            <select id="expFps" aria-label="导出帧率">
+              <option value="">默认</option>
+              <option value="60">60 fps</option>
+              <option value="30">30 fps</option>
+            </select></label
+          >
+        </div>
+        <div class="row">
+          <label><input id="expCaptions" type="checkbox" checked />自动字幕</label>
+          <label><input id="expFlash" type="checkbox" />击杀闪白 (MP4)</label>
+          <label><input id="expAlignDrop" type="checkbox" checked />对齐 Drop</label>
+        </div>
+        <div class="row">
+          <select id="expBgmSelect" aria-label="已上传 BGM" style="flex: 1">
+            <option value="">不使用 BGM</option>
+          </select>
+          <input
+            id="expBgmFile"
+            type="file"
+            accept=".mp3,.wav,.flac,.m4a,.aac,.ogg,.opus"
+            hidden
+          />
+          <button id="expBgmUploadBtn" type="button">选本地音乐</button>
+        </div>
+        <div class="row">
+          <input
+            id="expBgmPath"
+            placeholder="或粘贴本地 BGM 路径（选填）"
+            aria-label="本地 BGM 路径"
+          />
+          <button id="expBgmAnalyzeBtn" type="button">检测节拍</button>
+        </div>
+        <small id="expBgmInfo"></small>
+        <div class="row">
+          <input
+            id="expName"
+            placeholder="草稿名 / MP4 文件名（留空自动命名）"
+            aria-label="导出名称"
+          />
+        </div>
+        <div class="row">
+          <label><input id="expOverwrite" type="checkbox" />允许覆盖同名草稿 / 文件</label>
+        </div>
+        <small id="expDirs"></small>
+        <div class="row">
+          <button id="expRunJy" class="primary" type="button">直接导出剪映草稿</button>
+          <button id="expRunMp4" class="accent" type="button">直接导出 MP4</button>
+        </div>
+        <small id="expStatus" role="status"></small>
+        <details id="expCliDetails">
+          <summary>高级：查看 / 复制等效 CLI 命令</summary>
+          <div id="expCliBox"></div>
+        </details>
+      </div>
+
+      <div id="exportJobsWrap" hidden style="margin-top: 14px">
+        <div class="card-head">
+          <h3>导出任务 <span id="exportJobCount">0</span></h3>
+          <button id="expRefreshJobs" type="button">刷新</button>
+        </div>
+        <div id="exportJobs"></div>
+      </div>
     </aside>
   </main>
+
+  <div id="previewModal" class="modal-backdrop" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="previewModalTitle">
+      <div class="card-head">
+        <h3 id="previewModalTitle">成品预览</h3>
+        <button id="previewModalClose" type="button">关闭</button>
+      </div>
+      <video id="exportPreviewVideo" controls preload="metadata"></video>
+      <small id="previewModalPath"></small>
+    </div>
+  </div>
 
   <script src="/review.js"></script>
 </html>

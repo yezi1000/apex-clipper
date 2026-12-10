@@ -17,8 +17,13 @@ import numpy as np
 
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".flv", ".ts", ".webm", ".m4v"}
+AUDIO_EXTENSIONS = {".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus"}
 COARSE_PROXY_VERSION = "coarse_v2"
 COARSE_PROXY_CRF = 30
+
+
+class ExportCancelledError(RuntimeError):
+    """Raised when a user or server shutdown cancels an in-flight export job."""
 
 
 @dataclass
@@ -226,6 +231,51 @@ def probe_video(video_path: str | Path) -> VideoMetadata:
         size_bytes=path.stat().st_size,
         video_duration_sec=video_duration,
     )
+
+
+def probe_audio_file(audio_path: str | Path) -> dict[str, Any]:
+    """Verify that a file contains a valid audio stream and return basic audio metadata."""
+    ensure_ffmpeg_available()
+    path = Path(audio_path).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"音频文件不存在: {path}")
+
+    cmd = [
+        "ffprobe",
+        "-v",
+        "quiet",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        str(path),
+    ]
+    proc = _run_cmd(cmd)
+    info = json.loads(proc.stdout)
+    audio_stream = next(
+        (s for s in info.get("streams", []) if s.get("codec_type") == "audio"),
+        None,
+    )
+    if audio_stream is None:
+        raise ValueError(f"文件不包含有效音频流: {path.name}")
+
+    fmt = info.get("format", {})
+    dur_raw = fmt.get("duration") or audio_stream.get("duration") or 0.0
+    try:
+        duration_sec = max(0.0, float(dur_raw))
+    except (TypeError, ValueError):
+        duration_sec = 0.0
+    if not math.isfinite(duration_sec) or duration_sec <= 0.0:
+        raise ValueError(f"音频时长无效: {path.name}")
+
+    return {
+        "path": path,
+        "duration_sec": round(duration_sec, 3),
+        "codec": str(audio_stream.get("codec_name") or "unknown"),
+        "sample_rate": int(audio_stream.get("sample_rate") or 0),
+        "channels": int(audio_stream.get("channels") or 0),
+        "size_bytes": path.stat().st_size,
+    }
 
 
 _ENCODER_CACHE: dict[str, str] = {}

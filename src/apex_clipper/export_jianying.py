@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import shutil
+import threading
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from pyJianYingDraft import (
     AudioMaterial,
@@ -27,6 +28,7 @@ from pyJianYingDraft import (
 
 from .beat_sync import PlannedClip
 from .config import AppConfig
+from .ffmpeg_utils import ExportCancelledError
 
 
 def _sec_to_us(seconds: float) -> int:
@@ -46,12 +48,16 @@ def export_jianying_draft(
     add_captions: bool = True,
     allow_replace: bool = False,
     progress_cb: Optional[Callable[[str], None]] = None,
+    event_cb: Optional[Callable[[dict[str, Any]], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Path:
     """
     Generate a native JianYing draft referencing original HD Apex VODs directly (zero quality loss),
     aligned to BGM beats with volume ducking keyframes and Apex kill captions.
     """
     log = progress_cb or (lambda m: None)
+    if cancel_event is not None and cancel_event.is_set():
+        raise ExportCancelledError("导出已取消")
     if not planned_clips:
         raise ValueError("没有可导出到剪映草稿的高光片段。")
 
@@ -69,8 +75,32 @@ def export_jianying_draft(
     if target.exists() and not (target / "draft_content.json").is_file():
         raise ValueError(f"同名目录缺少 draft_content.json，无法覆盖: {target}")
     with TemporaryDirectory(dir=root, prefix=".apex-build-") as staging:
-        staged = _build_draft(planned_clips, config, Path(staging), name, bgm_path, bgm_start_sec,
-                              aspect, fps, add_captions, log)
+        staged = _build_draft(
+            planned_clips,
+            config,
+            Path(staging),
+            name,
+            bgm_path,
+            bgm_start_sec,
+            aspect,
+            fps,
+            add_captions,
+            log,
+            event_cb=event_cb,
+            cancel_event=cancel_event,
+        )
+        if cancel_event is not None and cancel_event.is_set():
+            raise ExportCancelledError("导出已取消")
+        if event_cb is not None:
+            event_cb(
+                {
+                    "stage": "finalizing",
+                    "stage_label": "正在提交剪映草稿目录...",
+                    "progress": 96.0,
+                    "clip_index": len(planned_clips),
+                    "clip_total": len(planned_clips),
+                }
+            )
         backup = root / f".apex-backup-{uuid4().hex}"
         if allow_replace and target.exists():
             target.rename(backup)
@@ -82,18 +112,57 @@ def export_jianying_draft(
             raise
         if backup.exists():
             shutil.rmtree(backup)
+    if event_cb is not None:
+        event_cb(
+            {
+                "stage": "finalizing",
+                "stage_label": "剪映草稿已生成",
+                "progress": 100.0,
+                "clip_index": len(planned_clips),
+                "clip_total": len(planned_clips),
+            }
+        )
     log(f"剪映草稿已生成: {target}")
     return target
 
 
 def _build_draft(
-    planned_clips: list[PlannedClip], config: AppConfig, root: Path, name: str,
-    bgm_path: Optional[str | Path], bgm_start_sec: float, aspect: str,
-    fps: Optional[int], add_captions: bool, log: Callable[[str], None],
+    planned_clips: list[PlannedClip],
+    config: AppConfig,
+    root: Path,
+    name: str,
+    bgm_path: Optional[str | Path],
+    bgm_start_sec: float,
+    aspect: str,
+    fps: Optional[int],
+    add_captions: bool,
+    log: Callable[[str], None],
+    *,
+    event_cb: Optional[Callable[[dict[str, Any]], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Path:
+    total_clips = len(planned_clips)
+
+    def _check_cancel() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise ExportCancelledError("导出已取消")
+
+    def _emit(stage: str, stage_label: str, progress: float, clip_index: int = 0) -> None:
+        if event_cb is not None:
+            event_cb(
+                {
+                    "stage": stage,
+                    "stage_label": stage_label,
+                    "progress": round(max(0.0, min(100.0, progress)), 1),
+                    "clip_index": clip_index,
+                    "clip_total": total_clips,
+                }
+            )
+
     target_fps = fps or config.export.default_fps
     width, height = (1080, 1920) if aspect == "9:16" else (1920, 1080)
 
+    _emit("building_draft", "正在初始化剪映工程与轨道...", 5.0, 0)
     folder = DraftFolder(str(root))
     script = folder.create_draft(
         name,
@@ -114,6 +183,7 @@ def _build_draft(
     last_text_end_us = 0
 
     for idx, clip in enumerate(planned_clips):
+        _check_cancel()
         src_path = str(Path(clip.record.source_video).resolve())
         if not Path(src_path).exists():
             raise FileNotFoundError(f"原视频不存在: {src_path}")
@@ -168,12 +238,21 @@ def _build_draft(
                 script.add_segment(t_seg, text_track)
                 last_text_end_us = txt_start_us + txt_dur_us
 
-        log(f"  · 写入剪映轨道 {idx + 1}/{len(planned_clips)}: #{clip.record.id} {clip.record.hook_caption or clip.record.category}")
+        clip_label = clip.record.hook_caption or clip.record.category
+        log(f"  · 写入剪映轨道 {idx + 1}/{total_clips}: #{clip.record.id} {clip_label}")
+        _emit(
+            "building_draft",
+            f"正在写入剪映轨道 {idx + 1}/{total_clips}: {clip_label}",
+            10.0 + 70.0 * ((idx + 1) / max(1, total_clips)),
+            idx + 1,
+        )
         cursor_us += dur_us
 
     total_dur_us = cursor_us
 
     if bgm_track is not None and bgm_path is not None and total_dur_us > 0:
+        _check_cancel()
+        _emit("writing_bgm", "正在写入 BGM 节拍与击杀闪避关键帧...", 85.0, total_clips)
         bgm_resolved = str(Path(bgm_path).expanduser().resolve())
         bgm_mat = AudioMaterial(bgm_resolved)
         bgm_cursor_us = 0
@@ -181,6 +260,7 @@ def _build_draft(
         seg_idx = 0
 
         while bgm_cursor_us < total_dur_us:
+            _check_cancel()
             remaining_us = total_dur_us - bgm_cursor_us
             src_start = first_src_start_us if seg_idx == 0 else 0
             avail_us = max(0, bgm_mat.duration - src_start)
@@ -225,5 +305,7 @@ def _build_draft(
             bgm_cursor_us += piece_us
             seg_idx += 1
 
+    _check_cancel()
+    _emit("finalizing", "正在保存草稿工程文件...", 92.0, total_clips)
     script.save()
     return root / name

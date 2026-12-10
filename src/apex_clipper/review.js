@@ -3,11 +3,15 @@ const el = (id) => document.getElementById(id),
   player = el("player");
 
 const PAGE_SIZE = 50;
-let boot = { videos: [], lists: [], weapons: [], config: null },
+let boot = { videos: [], lists: [], weapons: [], config: null, export_defaults: null },
   pageData = { items: [], page: 1, page_size: PAGE_SIZE, total: 0, filtered: 0, uncertain: 0, has_more: false },
   visible = [],
   windows = [],
   annotations = [],
+  exportJobs = [],
+  openLogJobIds = new Set(),
+  exportPollTimer = 0,
+  exportPollInFlight = false,
   selected = null,
   activeVideo = null,
   projectId = null,
@@ -137,6 +141,35 @@ async function apiPost(op, payload) {
   }
 }
 
+async function apiJsonPost(path, payload = {}) {
+  const r = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await r.json();
+  if (!r.ok) {
+    const err = Error(data.error || "请求失败");
+    err.status = r.status;
+    throw err;
+  }
+  return data;
+}
+async function apiUploadFile(path, file) {
+  const r = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": file.type || "application/octet-stream" },
+    body: file,
+  });
+  const data = await r.json();
+  if (!r.ok) {
+    const err = Error(data.error || "上传失败");
+    err.status = r.status;
+    throw err;
+  }
+  return data;
+}
+
 async function loadBootstrap() {
   boot = await apiGet("/api/bootstrap");
   const sourceVal = el("source").value || "all";
@@ -152,6 +185,7 @@ async function loadBootstrap() {
     wepVal,
   );
   if (!proj()) projectId = boot.lists[0]?.id ?? null;
+  hydrateExportControls();
   renderProjectsSelect();
   renderCutList();
 }
@@ -642,25 +676,446 @@ function renderCutList() {
       return d;
     }),
   );
-  el("export").replaceChildren();
-  if (p?.items.length) {
-    for (const cmd of ["export-jy", "export-mp4"]) {
-      const config = boot.config
-        ? " --config '" + boot.config.replaceAll("'", "''") + "'"
-        : "";
-      const line = "apex-clipper " + cmd + " --cut-list " + p.id + config;
-      el("export").append(
-        btn(
-          "复制 " + (cmd === "export-jy" ? "剪映" : "MP4") + " 导出命令",
-          async () => {
-            await navigator.clipboard.writeText(line);
-            msg(line);
-          },
-        ),
-        node("code", line),
-      );
+  renderExport(p);
+}
+
+// ---------- Direct Web UI Export & Progress Queue ----------
+
+const EXPORT_PREFS_KEY = "apex_clipper_export_prefs_v1";
+const exportStatusLabels = {
+  queued: "排队中",
+  running: "导出中",
+  succeeded: "已完成",
+  failed: "失败",
+  cancelled: "已取消",
+};
+
+function hasActiveExportJobs(jobs) {
+  return Boolean(
+    (jobs || []).some((j) => j.status === "queued" || j.status === "running"),
+  );
+}
+
+function upsertExportJob(jobs, job) {
+  const list = Array.isArray(jobs) ? jobs.slice() : [];
+  if (!job || !job.id) return list;
+  const idx = list.findIndex((x) => x.id === job.id);
+  if (idx >= 0) list[idx] = job;
+  else list.unshift(job);
+  return list;
+}
+
+function buildExportRequestPayload(target, cutList, form) {
+  if (!cutList || cutList.id == null) throw Error("请先选择包含素材的剪辑单");
+  const cleanTarget = String(target || "").toLowerCase();
+  if (cleanTarget !== "jy" && cleanTarget !== "mp4")
+    throw Error("未知导出类型: " + target);
+  const bgmId = String(form?.bgmId || "").trim();
+  const bgmPath = bgmId ? "" : String(form?.bgmPath || "").trim();
+  const fpsVal = form?.fps ? Number(form.fps) : null;
+  const customName = String(form?.name || "").trim();
+  return {
+    target: cleanTarget,
+    cut_list_id: Number(cutList.id),
+    revision: cutList.revision != null ? Number(cutList.revision) : undefined,
+    aspect: String(form?.aspect || "16:9"),
+    fps: fpsVal && Number.isFinite(fpsVal) ? fpsVal : null,
+    captions: Boolean(form?.captions ?? true),
+    align_drop: Boolean(form?.alignDrop ?? true),
+    flash: cleanTarget === "mp4" ? Boolean(form?.flash) : false,
+    overwrite: Boolean(form?.overwrite),
+    bgm_id: bgmId,
+    bgm_path: bgmPath,
+    draft_name: cleanTarget === "jy" ? customName : "",
+    output_name: cleanTarget === "mp4" ? customName : "",
+  };
+}
+
+function buildExportCliCommand(target, cutList, form, configPath, managedBgm, mp4OutputDir = "") {
+  if (!cutList || cutList.id == null) return "";
+  const quote = (s) => "'" + String(s).replaceAll("'", "''") + "'";
+  const cmd = target === "jy" ? "export-jy" : "export-mp4";
+  const parts = ["apex-clipper", cmd, "--cut-list", String(cutList.id)];
+  if (configPath) parts.push("--config", quote(configPath));
+  if (form?.aspect && form.aspect !== "16:9")
+    parts.push("--aspect", quote(form.aspect));
+  if (form?.fps) parts.push("--fps", String(form.fps));
+  if (form?.captions === false) parts.push("--no-captions");
+  let bgmPath = String(form?.bgmPath || "").trim();
+  if (form?.bgmId) {
+    const found = (managedBgm || []).find((b) => b.id === form.bgmId);
+    if (found?.path) bgmPath = found.path;
+  }
+  if (bgmPath) {
+    parts.push("--bgm", quote(bgmPath));
+    if (form?.alignDrop === false) parts.push("--no-align-drop");
+  }
+  const customName = String(form?.name || "").trim();
+  if (target === "jy") {
+    if (customName) parts.push("--name", quote(customName));
+    if (form?.overwrite) parts.push("--overwrite");
+  } else {
+    if (form?.flash) parts.push("--flash");
+    if (customName) {
+      const fname = customName.toLowerCase().endsWith(".mp4")
+        ? customName
+        : customName + ".mp4";
+      const sep = mp4OutputDir.includes("\\") ? "\\" : "/";
+      const outPath = mp4OutputDir
+        ? mp4OutputDir.replace(/[\\/]+$/, "") + sep + fname
+        : fname;
+      parts.push("-o", quote(outPath));
     }
   }
+  return parts.join(" ");
+}
+
+function readExportForm() {
+  return {
+    aspect: el("expAspect").value || "16:9",
+    fps: el("expFps").value || "",
+    captions: Boolean(el("expCaptions").checked),
+    flash: Boolean(el("expFlash").checked),
+    alignDrop: Boolean(el("expAlignDrop").checked),
+    bgmId: el("expBgmSelect").value || "",
+    bgmPath: el("expBgmPath").value || "",
+    name: el("expName").value || "",
+    overwrite: Boolean(el("expOverwrite").checked),
+  };
+}
+
+function saveExportPrefs() {
+  try {
+    const f = readExportForm();
+    localStorage.setItem(
+      EXPORT_PREFS_KEY,
+      JSON.stringify({
+        aspect: f.aspect,
+        fps: f.fps,
+        captions: f.captions,
+        flash: f.flash,
+        alignDrop: f.alignDrop,
+        bgmId: f.bgmId,
+        bgmPath: f.bgmPath,
+      }),
+    );
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
+function loadExportPrefs() {
+  try {
+    const raw = localStorage.getItem(EXPORT_PREFS_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function renderBgmSelect(preferredId = null) {
+  const managed = boot.export_defaults?.managed_bgm || [];
+  const cur = preferredId != null ? preferredId : el("expBgmSelect").value || "";
+  options(
+    el("expBgmSelect"),
+    [["", "不使用已上传 BGM"], ...managed.map((b) => [b.id, b.name])],
+    cur,
+  );
+}
+
+function hydrateExportControls() {
+  const d = boot.export_defaults || {};
+  const prefs = loadExportPrefs();
+  const fpsSel = el("expFps");
+  if (fpsSel.options.length) {
+    fpsSel.options[0].textContent = "默认 (" + (d.fps || 60) + " fps)";
+  }
+  renderBgmSelect(prefs?.bgmId ?? "");
+  if (prefs) {
+    if (prefs.aspect === "16:9" || prefs.aspect === "9:16")
+      el("expAspect").value = prefs.aspect;
+    if (prefs.fps === "" || prefs.fps === "60" || prefs.fps === "30")
+      el("expFps").value = prefs.fps;
+    el("expCaptions").checked = prefs.captions !== false;
+    el("expFlash").checked = Boolean(prefs.flash);
+    el("expAlignDrop").checked = prefs.alignDrop !== false;
+    if (!el("expBgmSelect").value && prefs.bgmPath)
+      el("expBgmPath").value = prefs.bgmPath;
+  }
+  const dirParts = [];
+  if (d.jianying_draft_root) dirParts.push("剪映目录: " + d.jianying_draft_root);
+  if (d.mp4_output_dir) dirParts.push("MP4 目录: " + d.mp4_output_dir);
+  if (d.video_encoder) dirParts.push("编码器: " + d.video_encoder);
+  el("expDirs").textContent = dirParts.join(" · ");
+}
+
+function renderExportCliPreview() {
+  const p = proj();
+  const box = el("expCliBox");
+  box.replaceChildren();
+  if (!p?.items?.length) return;
+  const form = readExportForm();
+  const managed = boot.export_defaults?.managed_bgm || [];
+  const mp4Dir = boot.export_defaults?.mp4_output_dir || "";
+  for (const target of ["jy", "mp4"]) {
+    const line = buildExportCliCommand(target, p, form, boot.config, managed, mp4Dir);
+    box.append(
+      btn(
+        "复制 " + (target === "jy" ? "剪映" : "MP4") + " 导出命令",
+        async () => {
+          await navigator.clipboard.writeText(line);
+          msg(line);
+        },
+      ),
+      node("code", line),
+    );
+  }
+}
+
+function renderExport(p) {
+  const wrap = el("export");
+  const hasItems = Boolean(p?.items?.length);
+  wrap.hidden = !hasItems;
+  if (!hasItems) return;
+  const totalSec = p.items.reduce(
+    (sum, it) => sum + Number(it.record?.duration_sec || 0),
+    0,
+  );
+  el("expClipSummary").textContent =
+    p.items.length + " 段 · 约 " + totalSec.toFixed(1) + "s";
+  renderExportCliPreview();
+}
+
+function stopExportPolling() {
+  if (exportPollTimer) {
+    clearInterval(exportPollTimer);
+    exportPollTimer = 0;
+  }
+}
+
+function ensureExportPolling() {
+  if (!hasActiveExportJobs(exportJobs)) {
+    stopExportPolling();
+    return;
+  }
+  if (exportPollTimer) return;
+  exportPollTimer = setInterval(() => {
+    if (exportPollInFlight) return;
+    exportPollInFlight = true;
+    loadExportJobs({ notifyTransitions: true })
+      .catch(() => {})
+      .finally(() => {
+        exportPollInFlight = false;
+      });
+  }, 600);
+}
+
+async function loadExportJobs({ notifyTransitions = false } = {}) {
+  const prevById = new Map(exportJobs.map((j) => [j.id, j.status]));
+  const res = await apiGet("/api/exports");
+  exportJobs = res.jobs || [];
+  renderExportJobs();
+  if (notifyTransitions) {
+    for (const j of exportJobs) {
+      const prev = prevById.get(j.id);
+      if (prev && (prev === "queued" || prev === "running")) {
+        if (j.status === "succeeded") {
+          msg(
+            (j.target === "jy" ? "剪映草稿" : "MP4 集锦") +
+              "导出完成：" +
+              j.output_path,
+          );
+        } else if (j.status === "failed") {
+          msg("导出失败：" + (j.error || "未知错误"));
+        } else if (j.status === "cancelled") {
+          msg("导出任务已取消");
+        }
+      }
+    }
+  }
+  ensureExportPolling();
+}
+
+function openExportPreview(job) {
+  const modal = el("previewModal");
+  const v = el("exportPreviewVideo");
+  el("previewModalTitle").textContent =
+    "成品预览 · " + (job.cut_list_name || job.id);
+  el("previewModalPath").textContent = job.output_path || "";
+  v.src =
+    "/api/exports/" + encodeURIComponent(job.id) + "/media?t=" + Date.now();
+  modal.hidden = false;
+  v.play().catch(() => {});
+}
+
+function closeExportPreview() {
+  const modal = el("previewModal");
+  if (modal.hidden) return;
+  const v = el("exportPreviewVideo");
+  v.pause();
+  v.removeAttribute("src");
+  v.load();
+  modal.hidden = true;
+}
+
+async function submitExport(target, overridePayload = null) {
+  el("expStatus").textContent = "";
+  const p = proj();
+  const payload =
+    overridePayload || buildExportRequestPayload(target, p, readExportForm());
+  try {
+    const res = await apiJsonPost("/api/exports", payload);
+    exportJobs = upsertExportJob(exportJobs, res.job);
+    renderExportJobs();
+    ensureExportPolling();
+    const label = target === "jy" ? "剪映草稿" : "MP4 集锦";
+    el("expStatus").textContent = "已提交" + label + "导出任务（" + res.job.id + "）";
+    msg("已开始后台导出" + label + "，导出期间可继续审片");
+  } catch (e) {
+    el("expStatus").textContent = e.message;
+    throw e;
+  }
+}
+
+function renderExportJobs() {
+  const wrap = el("exportJobsWrap");
+  const box = el("exportJobs");
+  el("exportJobCount").textContent = String(exportJobs.length);
+  wrap.hidden = !exportJobs.length;
+  if (!exportJobs.length) {
+    box.replaceChildren();
+    return;
+  }
+  box.replaceChildren(
+    ...exportJobs.map((job) => {
+      const card = node("div", "");
+      card.className = "job-card " + (job.status || "");
+
+      const head = node("div", "");
+      head.className = "card-head";
+      const targetName = job.target === "jy" ? "剪映草稿" : "MP4";
+      head.append(
+        node(
+          "strong",
+          targetName + " · " + (job.cut_list_name || "剪辑单 #" + job.cut_list_id),
+        ),
+      );
+      const badge = node("span", exportStatusLabels[job.status] || job.status);
+      badge.className = "job-badge " + (job.status || "");
+      head.append(badge);
+      card.append(head);
+
+      const metaParts = [
+        job.clip_total + " 段",
+        job.params?.aspect || "16:9",
+      ];
+      if (job.params?.bgm_name) metaParts.push("BGM: " + job.params.bgm_name);
+      if (job.elapsed_sec > 0) metaParts.push(job.elapsed_sec.toFixed(1) + "s");
+      card.append(node("small", metaParts.join(" · ")));
+
+      const pct = Math.max(0, Math.min(100, Number(job.progress || 0)));
+      const track = node("div", "");
+      track.className = "progress-track";
+      const fill = node("div", "");
+      fill.className = "progress-fill";
+      fill.style.width = pct + "%";
+      track.append(fill);
+      card.append(track);
+
+      card.append(
+        node("small", (job.stage_label || "") + " (" + pct.toFixed(0) + "%)"),
+      );
+
+      if (job.output_path) {
+        card.append(node("code", job.output_path));
+      }
+      if (job.error) {
+        const errEl = node("small", job.error);
+        errEl.className = "job-err";
+        card.append(errEl);
+      }
+
+      const actions = node("div", "");
+      actions.className = "row";
+      if (job.status === "queued" || job.status === "running") {
+        const cancelBtn = btn(
+          job.cancel_requested ? "正在取消..." : "取消导出",
+          async () => {
+            const res = await apiJsonPost(
+              "/api/exports/" + encodeURIComponent(job.id) + "/cancel",
+              {},
+            );
+            exportJobs = upsertExportJob(exportJobs, res.job);
+            renderExportJobs();
+            ensureExportPolling();
+          },
+          "danger",
+        );
+        cancelBtn.disabled = Boolean(job.cancel_requested);
+        actions.append(cancelBtn);
+      } else if (job.status === "succeeded") {
+        if (job.target === "mp4") {
+          actions.append(
+            btn("页内预览 MP4", () => openExportPreview(job), "primary"),
+          );
+        }
+        actions.append(
+          btn("打开所在目录", async () => {
+            await apiJsonPost(
+              "/api/exports/" + encodeURIComponent(job.id) + "/reveal",
+              {},
+            );
+            msg("已打开导出目录");
+          }),
+          btn("复制路径", async () => {
+            await navigator.clipboard.writeText(job.output_path);
+            msg("已复制路径：" + job.output_path);
+          }),
+        );
+      } else if (job.status === "failed" || job.status === "cancelled") {
+        actions.append(
+          btn("重试", async () => {
+            const retryList = boot.lists.find((x) => x.id === job.cut_list_id);
+            if (!retryList) throw Error("原剪辑单已不存在，请重新选择后导出");
+            const retryPayload = {
+              target: job.target,
+              cut_list_id: retryList.id,
+              revision: retryList.revision,
+              aspect: job.params?.aspect || "16:9",
+              fps: job.params?.fps || null,
+              captions: job.params?.captions !== false,
+              align_drop: job.params?.align_drop !== false,
+              flash: Boolean(job.params?.flash),
+              overwrite: Boolean(job.params?.overwrite),
+              bgm_id: job.params?.bgm_id || "",
+              bgm_path: job.params?.bgm_id ? "" : job.params?.bgm_path || "",
+              draft_name: job.params?.draft_name || "",
+              output_name: job.params?.output_name || "",
+            };
+            await submitExport(job.target, retryPayload);
+          }),
+        );
+      }
+      if (actions.childNodes.length) card.append(actions);
+
+      if (job.logs?.length) {
+        const det = node("details", "");
+        det.className = "job-logs";
+        if (openLogJobIds.has(job.id)) det.open = true;
+        det.ontoggle = () => {
+          if (det.open) openLogJobIds.add(job.id);
+          else openLogJobIds.delete(job.id);
+        };
+        det.append(
+          node("summary", "导出日志（" + job.logs.length + " 条）"),
+          node("pre", job.logs.join("\n")),
+        );
+        card.append(det);
+      }
+
+      return card;
+    }),
+  );
 }
 
 function updateLocalCutList(updatedList) {
@@ -1370,7 +1825,101 @@ click("annUndo", async () => {
   msg("已撤销标注 #" + targetId + "（修订历史已保留）");
 });
 
+for (const id of [
+  "expAspect",
+  "expFps",
+  "expCaptions",
+  "expFlash",
+  "expAlignDrop",
+  "expOverwrite",
+]) {
+  el(id).onchange = () => {
+    saveExportPrefs();
+    renderExportCliPreview();
+  };
+}
+el("expName").oninput = () => renderExportCliPreview();
+el("expBgmSelect").onchange = () => {
+  if (el("expBgmSelect").value) el("expBgmPath").value = "";
+  el("expBgmInfo").textContent = "";
+  saveExportPrefs();
+  renderExportCliPreview();
+};
+el("expBgmPath").oninput = () => {
+  if (el("expBgmPath").value.trim()) el("expBgmSelect").value = "";
+  el("expBgmInfo").textContent = "";
+  saveExportPrefs();
+  renderExportCliPreview();
+};
+click("expBgmUploadBtn", () => el("expBgmFile").click());
+el("expBgmFile").onchange = () =>
+  safe(async () => {
+    const file = el("expBgmFile").files?.[0];
+    if (!file) return;
+    el("expBgmInfo").textContent = "正在上传并校验音频: " + file.name + " ...";
+    try {
+      const res = await apiUploadFile(
+        "/api/bgm-upload?filename=" + encodeURIComponent(file.name),
+        file,
+      );
+      if (!boot.export_defaults) boot.export_defaults = {};
+      boot.export_defaults.managed_bgm = res.managed_bgm || [];
+      renderBgmSelect(res.bgm.id);
+      el("expBgmPath").value = "";
+      el("expBgmInfo").textContent =
+        "已上传 " +
+        res.bgm.name +
+        "（时长 " +
+        Number(res.bgm.duration_sec || 0).toFixed(1) +
+        "s，永久保存于 data/bgm/）";
+      saveExportPrefs();
+      renderExportCliPreview();
+    } catch (e) {
+      el("expBgmInfo").textContent = "";
+      throw e;
+    } finally {
+      el("expBgmFile").value = "";
+    }
+  });
+click("expBgmAnalyzeBtn", async () => {
+  const f = readExportForm();
+  if (!f.bgmId && !f.bgmPath.trim()) {
+    throw Error("请先选择或填写 BGM 文件");
+  }
+  el("expBgmInfo").textContent = "正在检测 BGM 节拍与 Drop 点...";
+  try {
+    const res = await apiJsonPost("/api/bgm-analyze", {
+      bgm_id: f.bgmId,
+      bgm_path: f.bgmId ? "" : f.bgmPath.trim(),
+    });
+    el("expBgmInfo").textContent =
+      "BPM " +
+      res.bpm +
+      " · 预计 Drop " +
+      Number(res.drop_time_sec).toFixed(2) +
+      "s · 鼓点 " +
+      res.beat_count +
+      " 个（" +
+      res.engine +
+      "）";
+  } catch (e) {
+    el("expBgmInfo").textContent = "";
+    throw e;
+  }
+});
+click("expRunJy", () => submitExport("jy"));
+click("expRunMp4", () => submitExport("mp4"));
+click("expRefreshJobs", () => loadExportJobs());
+click("previewModalClose", () => closeExportPreview());
+el("previewModal").onclick = (e) => {
+  if (e.target === el("previewModal")) closeExportPreview();
+};
+
 document.onkeydown = (e) => {
+  if (e.key === "Escape" && !el("previewModal").hidden) {
+    closeExportPreview();
+    return;
+  }
   if (
     e.target.matches("input,select,textarea") ||
     e.ctrlKey ||
@@ -1390,6 +1939,7 @@ document.onkeydown = (e) => {
 
 safe(async () => {
   await loadBootstrap();
+  await loadExportJobs();
   await loadAssets(1, { autoSelect: true });
   if (!visible.length && boot.videos.length) {
     el("source").value = String(boot.videos[0].id);

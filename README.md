@@ -83,7 +83,7 @@ apex-clipper eval-coarse data/bad_cases.json --run-fine -o data/eval_coarse.json
 ```
 
 > **审片台 (`review`) vs 静态看板 (`dashboard`) 的定位区分**：
-> - **`apex-clipper review`**（主工作台，由 `review_server.py` + `review.html`/`review.js` 提供）：实时读写 SQLite，支持服务端分页筛选、归属冲突人工确认、入/爆/出点微调、跨局剪辑单编排与播放器内 bad case 标注（按 `M` 键）。
+> - **`apex-clipper review`**（主工作台，由 `review_server.py` + `review.html`/`review.js` 提供）：实时读写 SQLite，支持服务端分页筛选、归属冲突人工确认、入/爆/出点微调、跨局剪辑单编排、**一键触发剪映草稿 / MP4 导出（含实时进度条、BGM 上传与节拍检测、取消/重试及成品页内预览）**，以及播放器内 bad case 标注（按 `M` 键）。
 > - **`apex-clipper dashboard`**（静态离线快照，由 `dashboard.py` 生成单文件 `output/index.html`）：无需启动本地服务，适合离线只读浏览已入库高光、归档短片预览与快速复制导出命令。
 
 - **素材库**支持逐杀、整波、手动素材和跨录像搜索。普通击倒可以入选；归属不清的淘汰单列待确认。旧库首次打开时从已有高光及击倒记录生成列表。历史漏检需要补标或重扫。
@@ -91,7 +91,7 @@ apex-clipper eval-coarse data/bad_cases.json --run-fine -o data/eval_coarse.json
 - 纯手动剪辑可以用 `apex-clipper review "D:/Apex/第一局.mp4"` 登记原片，无需模型调用。
 - **补片**时先选录像，设好时间后保存手动素材，或加入待精析区间。单个粗扫区间可稍后用 `--stage fine --windows ID` 分析。桥接模式继续支持 prepare-coarse、prepare-fine 与 import-highlights。
 - **剪辑单**可新建空单，也可从推荐前 12 条开始。用“加入当前剪辑单”跨局选片，箭头调整顺序。点击单内条目后保存切点，只影响这一份剪辑单。素材重扫后，唯一匹配的编辑自动恢复，有歧义的编辑留在“待确认”供人工关联。
-- **导出**使用剪辑单面板中的命令。如 `apex-clipper export-mp4 --cut-list 1 --bgm music.mp3` 或 `apex-clipper export-jy --cut-list 1`。导出按快照中的顺序、入点、爆点、出点执行。添加 BGM 后保留人工边界，重新导出无需重新识别。
+- **导出**可直接在审片台右侧剪辑单面板配置画幅（16:9 / 9:16）、帧率、字幕、闪白与 BGM（支持网页选本地音乐持久化存入 `data/bgm/` 或粘贴路径，并可先点「检测节拍」），点击「直接导出剪映草稿」或「直接导出 MP4」在后台队列执行并实时查看百分比进度、日志或中途取消；完成后支持页内预览 MP4、打开所在目录，也保留折叠的等效 CLI 命令复制（如 `apex-clipper export-mp4 --cut-list 1 --bgm music.mp3`）。导出按快照中的顺序、入点、爆点、出点执行，添加 BGM 后保留人工边界，重新导出无需重新识别。
 - `scan --stage all`（默认）连续运行两阶段。审片前无需切出归档短片。精析结果逐区间保存；默认续跑跳过已完成区间，使用 `--force` 可重新分析。仅完成部分区间时，已分析的素材可在审片台使用，传统高光库在该局所有区间完成后更新。
 
 ## 两种扫描模式与预设对比（自由选择）
@@ -333,8 +333,9 @@ apex-clipper/
 │   ├── bad_cases.py              # Bad Case 导出、环节诊断与 rules/api/bridge 定向回放
 │   ├── dashboard.py              # 本地静态离线只读 HTML 快照看板（output/index.html）
 │   ├── beat_sync.py              # BGM BPM/鼓点/Drop 检测与 peak_moment 自动卡点
-│   ├── export_ffmpeg.py          # 分类无损归档 + FFmpeg 16:9 / 9:16 自动混剪引擎
-│   ├── export_jianying.py        # pyJianYingDraft 原生剪映草稿导出引擎
+│   ├── export_ffmpeg.py          # 分类无损归档 + FFmpeg 16:9 / 9:16 自动混剪引擎（支持实时进度与取消）
+│   ├── export_jianying.py        # pyJianYingDraft 原生剪映草稿导出引擎（支持进度与原子替换）
+│   ├── export_jobs.py            # CLI 与审片台共享导出编排、后台 FIFO 任务队列与 data/bgm 托管
 │   └── cli.py                    # Typer + Rich 统一命令行入口
 ├── tests/
 │   ├── conftest.py               # 共享 pytest fixtures、mock API、合成媒体与 JS 辅助
@@ -404,7 +405,6 @@ Google AI Studio 的 Prepay 钱包余额为 `$0` 时会拦截请求（即使你�
 
 ### 近期 / 中期（聚焦 Apex 核心体验）
 - [ ] **混合粗扫实盘对照与默认模式决策**：在真实人工标注录像（覆盖安静单杀、补人、队友收割及无击杀身法片段）上运行 `eval-coarse --run-fine`，对比普通单杀找回率、队友击倒误归率、每小时录像上传量及每局人工审核耗时，决定是否将混合粗扫切换为默认模式
-- [ ] **本地轻量 Web UI 直接触发导出**：在审片台 / 看板里直接点击按钮执行剪映草稿或 MP4 导出并查看进度（替代仅复制 CLI 命令）
 - [ ] **剪映草稿预设转场 / 震屏特效模板**：为导出草稿提供一键爆点震屏与节奏转场预设
 - [ ] **OpenAI 兼容多模态接口**：支持 Qwen-VL / OpenRouter 等 OpenAI 兼容视觉模型接入
 
@@ -414,6 +414,7 @@ Google AI Studio 的 Prepay 钱包余额为 `$0` 时会拦截请求（即使你�
 <details>
 <summary><b>近期已完成</b></summary>
 
+- [x] 本地轻量 Web UI 直接触发导出：审片台支持直接配置画幅/帧率/字幕/闪白与 BGM（网页上传持久保存至 `data/bgm/` + 节拍检测），后台 FIFO 队列执行剪映草稿与 MP4 导出，实时显示阶段与渲染百分比进度、支持中途取消/重试、成品 MP4 页内 Range 预览与打开输出目录，并保留等效 CLI 命令联动复制
 - [x] 分块续跑与上传复用：拆分代理上传/推理/解析，复用有效远端文件 URI，按块缓存并记录每局上传字节数、重复上传与复用块数
 - [x] 事件发现与击倒归属解耦：独立保存事件时间、归属判断及 HUD 证据；画面反馈与 HUD 冲突时保留前后帧定位并进入人工待确认队列；落地混合粗扫候选生成与 `eval-coarse` 对照评测框架
 - [x] 审片台按需查询与增量更新：SQLite 索引化逐杀/整波素材库，支持服务端分页筛选、单条收藏增量更新与剪辑单局部刷新
