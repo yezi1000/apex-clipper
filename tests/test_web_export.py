@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import subprocess
+import sys
 import threading
 import time
 from typing import Any
@@ -856,3 +857,94 @@ def test_run_ffmpeg_step_terminates_real_ffmpeg_on_cancel(tmp_path: Path) -> Non
     assert not dest.exists()
     assert list(tmp_path.glob(".*.tmp_*")) == []
     assert any(f > 0.0 for f in fractions), f"Expected real -progress fractions, got {fractions}"
+
+
+def test_terminate_process_kills_shim_child_tree_and_releases_file_lock(tmp_path: Path) -> None:
+    """Simulate a Windows choco/scoop shim: parent spawns child holding an open write handle on a file.
+    _terminate_process must kill the entire process tree so the child is not orphaned and the file can be deleted."""
+    from apex_clipper import export_ffmpeg
+    from apex_clipper.ffmpeg_utils import unlink_file_retry
+
+    locked_file = tmp_path / "held_by_child.mp4"
+    child_code = (
+        "import sys, time\n"
+        "f = open(sys.argv[1], 'wb')\n"
+        "f.write(b'locked')\n"
+        "f.flush()\n"
+        "print('CHILD_READY', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    parent_code = (
+        "import subprocess, sys\n"
+        "p = subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]])\n"
+        "p.wait()\n"
+    )
+    popen_kwargs: dict[str, Any] = {}
+    if not sys.platform.startswith("win"):
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", parent_code, child_code, str(locked_file)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        encoding="utf-8",
+        **popen_kwargs,
+    )
+    try:
+        assert proc.stdout is not None
+        line = proc.stdout.readline().strip()
+        assert line == "CHILD_READY", f"Expected CHILD_READY, got {line!r}"
+        assert locked_file.exists()
+
+        t0 = time.monotonic()
+        export_ffmpeg._terminate_process(proc)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 5.0
+        assert proc.poll() is not None
+        # Child process holding the file handle must also be dead, allowing clean unlink on Windows
+        assert unlink_file_retry(locked_file) is True
+        assert not locked_file.exists()
+    finally:
+        export_ffmpeg._terminate_process(proc)
+        if proc.stdout is not None:
+            proc.stdout.close()
+
+
+def test_run_ffmpeg_atomic_cleanup_permission_error_never_masks_cancel(tmp_path: Path, monkeypatch) -> None:
+    """Even if a transient OS lock blocks staging cleanup, ExportCancelledError must not be masked."""
+    from apex_clipper import export_ffmpeg
+
+    dest = tmp_path / "cancelled.mp4"
+    cancel_event = threading.Event()
+
+    def raising_cancel(*_args, **_kwargs):
+        cancel_event.set()
+        raise ExportCancelledError("导出已取消")
+
+    real_unlink = Path.unlink
+
+    def blocked_staging_unlink(self: Path, missing_ok: bool = False):
+        if ".tmp_" in self.name:
+            raise PermissionError("WinError 32 simulated lock")
+        return real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(export_ffmpeg, "_run_ffmpeg_step", raising_cancel)
+    monkeypatch.setattr(Path, "unlink", blocked_staging_unlink)
+
+    # Speed up retry delay so the test runs instantaneously
+    orig_unlink_retry = export_ffmpeg.unlink_file_retry
+    monkeypatch.setattr(
+        export_ffmpeg,
+        "unlink_file_retry",
+        lambda p: orig_unlink_retry(p, retries=2, delay_sec=0.01),
+    )
+
+    with pytest.raises(ExportCancelledError, match="导出已取消"):
+        export_ffmpeg._run_ffmpeg_atomic(
+            ["ffmpeg", "-y"],
+            dest,
+            expected_duration_sec=5.0,
+            cancel_event=cancel_event,
+        )
+    assert not dest.exists()

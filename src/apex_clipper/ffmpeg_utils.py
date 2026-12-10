@@ -485,6 +485,26 @@ def replace_file_atomic(
     ) from last_exc
 
 
+def unlink_file_retry(
+    path: Path,
+    *,
+    retries: int = 10,
+    delay_sec: float = 0.1,
+) -> bool:
+    """Best-effort unlink with brief retries for transient Windows file locks; never raises OSError."""
+    attempts = max(1, int(retries) + 1)
+    for attempt in range(attempts):
+        try:
+            path.unlink(missing_ok=True)
+            return True
+        except PermissionError:
+            if attempt + 1 < attempts:
+                time.sleep(delay_sec)
+        except OSError:
+            return False
+    return not path.exists()
+
+
 def _render_atomic(
     cmd: list[str],
     destination: Path,

@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import ctypes
+import os
 import re
+import signal
 import subprocess
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -20,6 +24,7 @@ from .ffmpeg_utils import (
     ensure_ffmpeg_available,
     probe_video,
     replace_file_atomic,
+    unlink_file_retry,
     validate_video_clip,
 )
 from .schemas import CATEGORY_FOLDER_MAP, HighlightRecord
@@ -68,9 +73,158 @@ def _run_ffmpeg(cmd: list[str]) -> None:
         raise RuntimeError(f"FFmpeg 渲染失败:\n{tail}")
 
 
-def _terminate_process(proc: subprocess.Popen[str]) -> None:
+if sys.platform.startswith("win"):
+    import ctypes.wintypes as _wt
+
+    _TH32CS_SNAPPROCESS = 0x00000002
+    _PROCESS_TERMINATE = 0x0001
+    _SYNCHRONIZE = 0x00100000
+    _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    class _PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", _wt.DWORD),
+            ("cntUsage", _wt.DWORD),
+            ("th32ProcessID", _wt.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", _wt.DWORD),
+            ("cntThreads", _wt.DWORD),
+            ("th32ParentProcessID", _wt.DWORD),
+            ("pcPriClassBase", _wt.LONG),
+            ("dwFlags", _wt.DWORD),
+            ("szExeFile", _wt.WCHAR * 260),
+        ]
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, _wt.LPCWSTR]
+    _kernel32.CreateJobObjectW.restype = _wt.HANDLE
+    _kernel32.AssignProcessToJobObject.argtypes = [_wt.HANDLE, _wt.HANDLE]
+    _kernel32.AssignProcessToJobObject.restype = _wt.BOOL
+    _kernel32.TerminateJobObject.argtypes = [_wt.HANDLE, _wt.UINT]
+    _kernel32.TerminateJobObject.restype = _wt.BOOL
+    _kernel32.CreateToolhelp32Snapshot.argtypes = [_wt.DWORD, _wt.DWORD]
+    _kernel32.CreateToolhelp32Snapshot.restype = _wt.HANDLE
+    _kernel32.Process32FirstW.argtypes = [_wt.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    _kernel32.Process32FirstW.restype = _wt.BOOL
+    _kernel32.Process32NextW.argtypes = [_wt.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    _kernel32.Process32NextW.restype = _wt.BOOL
+    _kernel32.OpenProcess.argtypes = [_wt.DWORD, _wt.BOOL, _wt.DWORD]
+    _kernel32.OpenProcess.restype = _wt.HANDLE
+    _kernel32.TerminateProcess.argtypes = [_wt.HANDLE, _wt.UINT]
+    _kernel32.TerminateProcess.restype = _wt.BOOL
+    _kernel32.WaitForSingleObject.argtypes = [_wt.HANDLE, _wt.DWORD]
+    _kernel32.WaitForSingleObject.restype = _wt.DWORD
+    _kernel32.CloseHandle.argtypes = [_wt.HANDLE]
+    _kernel32.CloseHandle.restype = _wt.BOOL
+
+
+def _win_attach_job(proc: subprocess.Popen[Any]) -> Optional[int]:
+    """Attach a Windows subprocess to an anonymous Job Object so all descendants are tracked."""
+    if not sys.platform.startswith("win"):
+        return None
+    proc_handle = getattr(proc, "_handle", None)
+    if not proc_handle:
+        return None
+    job = _kernel32.CreateJobObjectW(None, None)
+    if not job:
+        return None
+    if not _kernel32.AssignProcessToJobObject(job, int(proc_handle)):
+        _kernel32.CloseHandle(job)
+        return None
+    return int(job)
+
+
+def _win_close_handle(handle: Optional[int]) -> None:
+    if sys.platform.startswith("win") and handle:
+        try:
+            _kernel32.CloseHandle(handle)
+        except OSError:
+            pass
+
+
+def _win_descendant_pids(root_pid: int) -> list[int]:
+    """Return all descendant PIDs of root_pid in bottom-up (children-first) order via Toolhelp32."""
+    if not sys.platform.startswith("win"):
+        return []
+    snap = _kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == _INVALID_HANDLE_VALUE:
+        return []
+    children: dict[int, list[int]] = {}
+    try:
+        entry = _PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        ok = _kernel32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            children.setdefault(int(entry.th32ParentProcessID), []).append(int(entry.th32ProcessID))
+            ok = _kernel32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        _kernel32.CloseHandle(snap)
+
+    order: list[int] = []
+    visited: set[int] = {int(root_pid)}
+
+    def _dfs(pid: int) -> None:
+        for child in children.get(pid, ()):
+            if child in visited:
+                continue
+            visited.add(child)
+            _dfs(child)
+            order.append(child)
+
+    _dfs(int(root_pid))
+    return order
+
+
+def _terminate_process(proc: subprocess.Popen[Any], *, job_handle: Optional[int] = None) -> None:
+    """Terminate an FFmpeg process and its entire child process tree (e.g. Windows choco/scoop shims)."""
+    if sys.platform.startswith("win"):
+        # Capture descendant handles BEFORE terminating the parent shim so we can both kill
+        # and synchronously WaitForSingleObject on every child (ensuring file handles are released).
+        desc_handles: list[int] = []
+        for pid in _win_descendant_pids(proc.pid):
+            h = _kernel32.OpenProcess(_PROCESS_TERMINATE | _SYNCHRONIZE, False, pid)
+            if h:
+                desc_handles.append(int(h))
+
+        try:
+            if job_handle:
+                _kernel32.TerminateJobObject(job_handle, 1)
+            for h in desc_handles:
+                _kernel32.TerminateProcess(h, 1)
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            for h in desc_handles:
+                _kernel32.WaitForSingleObject(h, 3000)
+        finally:
+            for h in desc_handles:
+                _win_close_handle(h)
+
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                pass
+        return
+
     if proc.poll() is not None:
         return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=3.0)
+        return
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=3.0)
+            return
+        except (OSError, subprocess.SubprocessError):
+            pass
+    except OSError:
+        pass
+
     try:
         proc.terminate()
         proc.wait(timeout=3.0)
@@ -121,6 +275,10 @@ def _run_ffmpeg_step(
     if on_fraction is not None and run_cmd and run_cmd[0] == "ffmpeg":
         run_cmd = [run_cmd[0], "-nostats", "-progress", "pipe:1", *run_cmd[1:]]
 
+    popen_kwargs: dict[str, Any] = {}
+    if not sys.platform.startswith("win"):
+        popen_kwargs["start_new_session"] = True
+
     with tempfile.TemporaryFile(mode="w+b") as stderr_tmp:
         proc = subprocess.Popen(
             run_cmd,
@@ -130,7 +288,9 @@ def _run_ffmpeg_step(
             encoding="utf-8",
             errors="replace",
             bufsize=1,
+            **popen_kwargs,
         )
+        job_handle = _win_attach_job(proc)
 
         reader: Optional[threading.Thread] = None
         if on_fraction is not None and proc.stdout is not None:
@@ -139,23 +299,26 @@ def _run_ffmpeg_step(
             def _drain_progress() -> None:
                 last_frac = -1.0
                 assert proc.stdout is not None
-                for raw_line in proc.stdout:
-                    line = raw_line.strip()
-                    if "=" not in line:
-                        continue
-                    key, val = line.split("=", 1)
-                    if key == "progress" and val.strip() == "end":
-                        if last_frac < 1.0:
-                            last_frac = 1.0
-                            on_fraction(1.0)
-                        continue
-                    if dur > 0.0:
-                        elapsed = _parse_progress_time_sec(key, val)
-                        if elapsed is not None:
-                            frac = max(0.0, min(0.99, elapsed / dur))
-                            if frac - last_frac >= 0.01:
-                                last_frac = frac
-                                on_fraction(frac)
+                try:
+                    for raw_line in proc.stdout:
+                        line = raw_line.strip()
+                        if "=" not in line:
+                            continue
+                        key, val = line.split("=", 1)
+                        if key == "progress" and val.strip() == "end":
+                            if last_frac < 1.0:
+                                last_frac = 1.0
+                                on_fraction(1.0)
+                            continue
+                        if dur > 0.0:
+                            elapsed = _parse_progress_time_sec(key, val)
+                            if elapsed is not None:
+                                frac = max(0.0, min(0.99, elapsed / dur))
+                                if frac - last_frac >= 0.01:
+                                    last_frac = frac
+                                    on_fraction(frac)
+                except (OSError, ValueError):
+                    pass
 
             reader = threading.Thread(target=_drain_progress, daemon=True)
             reader.start()
@@ -164,22 +327,21 @@ def _run_ffmpeg_step(
             while proc.poll() is None:
                 if cancel_event is not None:
                     if cancel_event.wait(0.08):
-                        _terminate_process(proc)
-                        if reader is not None:
-                            reader.join(timeout=2.0)
+                        _terminate_process(proc, job_handle=job_handle)
                         raise ExportCancelledError("导出已取消")
                 else:
                     proc.wait()
         finally:
-            if proc.poll() is None:
-                _terminate_process(proc)
+            if proc.poll() is None or (cancel_event is not None and cancel_event.is_set()):
+                _terminate_process(proc, job_handle=job_handle)
+            _win_close_handle(job_handle)
+            if reader is not None:
+                reader.join(timeout=2.0)
             if proc.stdout is not None:
                 try:
                     proc.stdout.close()
                 except OSError:
                     pass
-            if reader is not None:
-                reader.join(timeout=2.0)
 
         if cancel_event is not None and cancel_event.is_set():
             raise ExportCancelledError("导出已取消")
@@ -232,7 +394,7 @@ def _run_ffmpeg_atomic(
             raise ExportCancelledError("导出已取消")
         replace_file_atomic(staging, destination)
     finally:
-        staging.unlink(missing_ok=True)
+        unlink_file_retry(staging)
 
 
 def _expected_clip_duration(rec: HighlightRecord, src_duration_sec: Optional[float]) -> float:
@@ -399,7 +561,7 @@ def export_montage_mp4(
     total_clip_dur = max(0.1, sum(c.duration_sec for c in planned_clips))
     done_dur = 0.0
 
-    with tempfile.TemporaryDirectory(prefix="apex_montage_") as tmp_dir_str:
+    with tempfile.TemporaryDirectory(prefix="apex_montage_", ignore_cleanup_errors=True) as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
         seg_paths: list[Path] = []
 
