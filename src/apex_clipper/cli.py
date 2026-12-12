@@ -22,7 +22,7 @@ from .bad_cases import (
 )
 from .beat_sync import analyze_bgm, plan_timeline
 from .bridge import import_fine_results, prepare_coarse_batch, prepare_fine_batch
-from .cleaner import clean_intermediate_artifacts
+from .cleaner import PendingStateReadError, clean_intermediate_artifacts
 from .config import AppConfig, SCAN_PRESETS, apply_preset, load_config
 from .dashboard import generate_dashboard
 from .database import HighlightDatabase
@@ -542,12 +542,16 @@ def cmd_clean(
     if temp:
         selected_scopes.append("temp")
 
-    result = clean_intermediate_artifacts(
-        cfg,
-        scopes=selected_scopes or None,
-        dry_run=dry_run,
-        keep_pending=keep_pending,
-    )
+    try:
+        result = clean_intermediate_artifacts(
+            cfg,
+            scopes=selected_scopes or None,
+            dry_run=dry_run,
+            keep_pending=keep_pending,
+        )
+    except PendingStateReadError as exc:
+        console.print(f"[bold red]清理已中止：[/bold red]{exc}")
+        raise typer.Exit(code=1)
 
     if result.total_files == 0 and result.total_dirs == 0 and not result.errors:
         if result.skipped_pending_hashes:
@@ -591,7 +595,8 @@ def cmd_clean(
     console.print("[dim]提示：正式高光库 (highlights.db)、分类归档短片 (output/library) 与导出成品均未改动。[/dim]")
 
     if result.errors:
-        console.print(f"[bold red]有 {len(result.errors)} 个路径未能删除：[/bold red]")
+        err_action = "未能扫描" if dry_run else "未能删除"
+        console.print(f"[bold red]有 {len(result.errors)} 个路径{err_action}：[/bold red]")
         for bad_path, msg in result.errors[:10]:
             console.print(f"  [red]- {bad_path}: {msg}[/red]")
         raise typer.Exit(code=1)

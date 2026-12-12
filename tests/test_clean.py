@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import sqlite3
+import stat
+import subprocess
+from types import SimpleNamespace
 
 import pytest
 from typer.testing import CliRunner
 
 from apex_clipper import cli
-from apex_clipper.cleaner import clean_intermediate_artifacts, load_pending_video_hashes
+from apex_clipper.cleaner import (
+    PendingStateReadError,
+    _is_link_or_junction,
+    clean_intermediate_artifacts,
+    load_pending_video_hashes,
+)
 from apex_clipper.config import AppConfig
 from apex_clipper.database import HighlightDatabase
 
@@ -277,3 +286,225 @@ def test_clean_reports_locked_file_errors_without_aborting(
     assert locked.exists()
     assert "未能删除" in res.stdout
     assert "50 B" in res.stdout
+
+
+def test_clean_skips_windows_junctions_cross_platform(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Simulated Windows NTFS junctions must never be traversed or deleted even when is_symlink() is False."""
+    cfg = AppConfig(base_dir=tmp_path)
+
+    junc_hash_file = _write_bytes(tmp_path / "data/cache/junc_hash/coarse_v2/keep1.mp4", b"1" * 100)
+    junc_coarse_file = _write_bytes(tmp_path / "data/cache/real_hash/coarse_v2/keep2.mp4", b"2" * 100)
+    nested_junc_file = _write_bytes(tmp_path / "data/cache/real_hash/fine_v2/nested_junc/keep3.mp4", b"3" * 100)
+    regular_fine_file = _write_bytes(tmp_path / "data/cache/real_hash/fine_v2/deletable.mp4", b"4" * 40)
+    junc_archive_tmp = _write_bytes(tmp_path / "output/library/junc_sub/.keep.tmp_99.mp4", b"5" * 80)
+
+    junction_path_objs = [
+        tmp_path / "data/cache/junc_hash",
+        tmp_path / "data/cache/real_hash/coarse_v2",
+        tmp_path / "data/cache/real_hash/fine_v2/nested_junc",
+        tmp_path / "output/library/junc_sub",
+    ]
+    junction_keys = {os.path.normcase(os.path.abspath(str(p))) for p in junction_path_objs}
+
+    orig_lstat = os.lstat
+
+    def fake_lstat(path: os.PathLike[str] | str) -> object:
+        st = orig_lstat(path)
+        if os.path.normcase(os.path.abspath(os.fspath(path))) in junction_keys:
+            return SimpleNamespace(
+                st_mode=st.st_mode,
+                st_size=st.st_size,
+                st_file_attributes=getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400),
+                st_reparse_tag=getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+            )
+        return st
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+
+    for jp in junction_path_objs:
+        assert not jp.is_symlink()
+        assert _is_link_or_junction(jp) is True
+
+    dry = clean_intermediate_artifacts(cfg, dry_run=True)
+    # Only the single regular file inside fine_v2 should be counted (40 bytes)
+    assert dry.total_files == 1
+    assert dry.total_bytes == 40
+
+    real = clean_intermediate_artifacts(cfg, dry_run=False)
+    assert not regular_fine_file.exists()
+    # Every file behind a junction must remain completely untouched
+    assert junc_hash_file.exists()
+    assert junc_coarse_file.exists()
+    assert nested_junc_file.exists()
+    assert junc_archive_tmp.exists()
+    # fine_v2 could not be rmdir()'d because nested_junc was safely left intact
+    assert any(p == tmp_path / "data/cache/real_hash/fine_v2" for p, _ in real.errors)
+
+
+def test_clean_skips_cache_root_when_configured_path_is_junction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Relative config.library.cache_dir pointing at a junction must not be resolved-through and wiped."""
+    cfg = AppConfig(base_dir=tmp_path)
+    victim = _write_bytes(tmp_path / "data/cache/h1/coarse_v2/keep.mp4", b"k" * 50)
+    cache_root_key = os.path.normcase(os.path.abspath(str(tmp_path / "data/cache")))
+
+    orig_lstat = os.lstat
+
+    def fake_lstat(path: os.PathLike[str] | str) -> object:
+        st = orig_lstat(path)
+        if os.path.normcase(os.path.abspath(os.fspath(path))) == cache_root_key:
+            return SimpleNamespace(
+                st_mode=st.st_mode,
+                st_size=st.st_size,
+                st_file_attributes=getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400),
+                st_reparse_tag=getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+            )
+        return st
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    res = clean_intermediate_artifacts(cfg)
+    assert res.total_files == 0
+    assert victim.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows-only real NTFS junction test")
+def test_clean_skips_real_windows_ntfs_junction(tmp_path: Path) -> None:
+    cfg = AppConfig(base_dir=tmp_path)
+    external = tmp_path / "external_data"
+    precious = _write_bytes(external / "precious.mp4", b"precious")
+    precious_tmp = _write_bytes(external / ".precious.tmp_1.mp4", b"precious_tmp")
+
+    nested_parent = tmp_path / "data/cache/h_real/coarse_v2"
+    nested_parent.mkdir(parents=True, exist_ok=True)
+    junc = nested_parent / "linked_external"
+
+    proc = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(junc), str(external)],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        pytest.skip(f"Environment does not permit creating NTFS junctions: {proc.stderr.strip()}")
+
+    assert not junc.is_symlink()
+    assert _is_link_or_junction(junc) is True
+
+    res = clean_intermediate_artifacts(cfg)
+    assert precious.exists()
+    assert precious_tmp.exists()
+    assert res.errors  # coarse_v2 rmdir fails because junction was preserved
+
+
+def test_clean_reports_scandir_permission_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_path = _write_config_yaml(tmp_path)
+    unreadable_coarse_sub = tmp_path / "data/cache/h1/coarse_v2/blocked"
+    _write_bytes(unreadable_coarse_sub / "chunk.mp4", b"x" * 20)
+    ok_chunk = _write_bytes(tmp_path / "data/cache/h1/coarse_v2/ok.mp4", b"y" * 30)
+    unreadable_montage_sub = tmp_path / "output/montages/blocked_dir"
+    unreadable_montage_sub.mkdir(parents=True, exist_ok=True)
+
+    blocked_keys = {
+        os.path.normcase(os.path.abspath(str(unreadable_coarse_sub))),
+        os.path.normcase(os.path.abspath(str(unreadable_montage_sub))),
+    }
+    orig_scandir = os.scandir
+
+    def fake_scandir(path: os.PathLike[str] | str = "."):
+        if os.path.normcase(os.path.abspath(os.fspath(path))) in blocked_keys:
+            raise PermissionError("access denied")
+        return orig_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", fake_scandir)
+
+    runner = CliRunner()
+    dry = runner.invoke(cli.app, ["clean", "--config", str(cfg_path), "--dry-run"])
+    assert dry.exit_code == 1
+    assert "未能扫描" in dry.stdout
+    assert ok_chunk.exists()
+
+    real = runner.invoke(cli.app, ["clean", "--config", str(cfg_path)])
+    assert real.exit_code == 1
+    assert "未能删除" in real.stdout
+    assert not ok_chunk.exists()
+
+
+def test_keep_pending_fails_closed_and_uses_readonly_sqlite_uri(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_path = _write_config_yaml(tmp_path)
+    db_path = tmp_path / "data/highlights.db"
+    cached_chunk = _write_bytes(tmp_path / "data/cache/h1/coarse_v2/c.mp4", b"c" * 32)
+
+    # 1. Corrupt DB must abort --keep-pending without deleting anything
+    _write_bytes(db_path, b"not a valid sqlite database")
+    runner = CliRunner()
+    corrupt_res = runner.invoke(cli.app, ["clean", "--config", str(cfg_path), "--keep-pending"])
+    assert corrupt_res.exit_code == 1
+    assert "清理已中止" in corrupt_res.stdout
+    assert cached_chunk.exists()
+
+    # 2. Real exclusive DB lock (rollback journal) must raise PendingStateReadError
+    db_path.unlink()
+    writer = sqlite3.connect(str(db_path), isolation_level=None)
+    writer.execute("PRAGMA journal_mode=DELETE;")
+    writer.execute("CREATE TABLE source_videos (id INTEGER PRIMARY KEY, file_hash TEXT, scan_complete INTEGER)")
+    writer.execute("INSERT INTO source_videos VALUES (1, 'h1', 0)")
+    writer.execute("BEGIN EXCLUSIVE")
+    try:
+        with pytest.raises(PendingStateReadError):
+            load_pending_video_hashes(db_path, timeout_sec=0.05, busy_timeout_ms=50)
+    finally:
+        writer.execute("ROLLBACK")
+        writer.close()
+
+    # 3. Verify read-only URI + timeout=15.0 and fail-closed if review_windows query locks
+    seen_connect: list[tuple[str, bool, float]] = []
+    orig_connect = sqlite3.connect
+
+    def recording_connect(database: str, *args, **kwargs):
+        seen_connect.append((str(database), bool(kwargs.get("uri")), float(kwargs.get("timeout", -1))))
+        return orig_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", recording_connect)
+    assert load_pending_video_hashes(db_path) == {"h1"}
+    assert len(seen_connect) == 1
+    uri_used, is_uri, timeout_used = seen_connect[0]
+    assert is_uri is True
+    assert uri_used.endswith("?mode=ro")
+    assert timeout_used == 15.0
+
+    # 4. Lock raised during review_windows query must fail closed (never swallowed)
+    db_rw_path = tmp_path / "data/rw_locked.db"
+    HighlightDatabase(db_rw_path)
+
+    class _LockingConn:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, *args, **kwargs):
+            if "FROM review_windows" in sql:
+                raise sqlite3.OperationalError("database is locked")
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def close(self) -> None:
+            self._inner.close()
+
+    monkeypatch.setattr(
+        sqlite3,
+        "connect",
+        lambda database, *args, **kwargs: _LockingConn(orig_connect(database, *args, **kwargs)),
+    )
+    with pytest.raises(PendingStateReadError, match="database is locked"):
+        load_pending_video_hashes(db_rw_path)
+
+    # 5. Non-file DB path (directory) must fail closed
+    dir_db = tmp_path / "dir_as_db"
+    dir_db.mkdir()
+    with pytest.raises(PendingStateReadError):
+        load_pending_video_hashes(dir_db)
+
