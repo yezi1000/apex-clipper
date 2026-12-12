@@ -22,6 +22,7 @@ from .bad_cases import (
 )
 from .beat_sync import analyze_bgm, plan_timeline
 from .bridge import import_fine_results, prepare_coarse_batch, prepare_fine_batch
+from .cleaner import clean_intermediate_artifacts
 from .config import AppConfig, SCAN_PRESETS, apply_preset, load_config
 from .dashboard import generate_dashboard
 from .database import HighlightDatabase
@@ -505,6 +506,95 @@ def cmd_archive(
     dash = generate_dashboard(db, cfg.resolve_path(cfg.library.dashboard_path))
     console.print(f"[bold green]归档完成！共导出 {len(paths)} 个分类短片。[/bold green]")
     console.print(f"打开可视化预览看板：[link={dash.as_uri()}]{dash}[/link]")
+
+
+@app.command("clean")
+def cmd_clean(
+    config: Optional[Path] = typer.Option(None, "--config", "-c", help="自定义 config.yaml 路径"),
+    coarse: bool = typer.Option(False, "--coarse", help="清理 Stage 1 粗扫代理块与旧版候选文件"),
+    fine: bool = typer.Option(False, "--fine", help="清理 Stage 2 精析代理片段"),
+    runs: bool = typer.Option(False, "--runs", help="清理 Antigravity 工作流运行目录与桥接清单 JSON"),
+    eval_cache: bool = typer.Option(False, "--eval", "--replay", help="清理 Bad Case 回放与粗扫评测缓存"),
+    temp: bool = typer.Option(False, "--temp", help="清理中断遗留的临时中转文件 (.*.tmp_*)"),
+    keep_pending: bool = typer.Option(
+        False,
+        "--keep-pending",
+        help="跳过数据库中尚未完成扫描录像的代理缓存，保留断点续跑现场",
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        "-n",
+        help="仅预览可清理项与预计释放空间，不实际删除任何文件",
+    ),
+) -> None:
+    """清理中间产物缓存（默认清理全部类别，不影响高光库、归档短片与导出成品）。"""
+    cfg = load_config(config)
+    selected_scopes: list[str] = []
+    if coarse:
+        selected_scopes.append("coarse")
+    if fine:
+        selected_scopes.append("fine")
+    if runs:
+        selected_scopes.append("runs")
+    if eval_cache:
+        selected_scopes.append("eval")
+    if temp:
+        selected_scopes.append("temp")
+
+    result = clean_intermediate_artifacts(
+        cfg,
+        scopes=selected_scopes or None,
+        dry_run=dry_run,
+        keep_pending=keep_pending,
+    )
+
+    if result.total_files == 0 and result.total_dirs == 0 and not result.errors:
+        if result.skipped_pending_hashes:
+            console.print(
+                f"[yellow]没有可清理的中间产物（已按 --keep-pending 保留 "
+                f"{len(result.skipped_pending_hashes)} 个未完成扫描的录像缓存）。[/yellow]"
+            )
+        else:
+            console.print("[green]缓存目录很干净，没有需要清理的中间产物。[/green]")
+        return
+
+    action_word = "预计释放" if dry_run else "已释放"
+    title = "Apex Clipper · 中间产物清理预览 (Dry Run)" if dry_run else "Apex Clipper · 中间产物清理结果"
+    t = Table(title=title)
+    t.add_column("中间产物类别", style="cyan")
+    t.add_column("文件数", justify="right")
+    t.add_column("目录数", justify="right")
+    t.add_column(action_word, justify="right", style="magenta")
+
+    for scope in result.scopes:
+        stat = result.by_scope[scope]
+        t.add_row(
+            stat.label,
+            str(stat.files_count),
+            str(stat.dirs_count),
+            _fmt_bytes(stat.bytes_freed),
+        )
+    if result.pruned_empty_dirs:
+        t.add_row("空录像缓存目录", "0", str(len(result.pruned_empty_dirs)), "0 B")
+
+    console.print(t)
+    prefix = "[预览] 预计清理" if dry_run else "清理完成！共清理"
+    console.print(
+        f"[bold green]{prefix} {result.total_files} 个文件、"
+        f"{result.total_dirs} 个目录，{action_word} {_fmt_bytes(result.total_bytes)}。[/bold green]"
+    )
+    if result.skipped_pending_hashes:
+        console.print(
+            f"[yellow]已按 --keep-pending 保留 {len(result.skipped_pending_hashes)} 个未完成扫描录像的代理缓存。[/yellow]"
+        )
+    console.print("[dim]提示：正式高光库 (highlights.db)、分类归档短片 (output/library) 与导出成品均未改动。[/dim]")
+
+    if result.errors:
+        console.print(f"[bold red]有 {len(result.errors)} 个路径未能删除：[/bold red]")
+        for bad_path, msg in result.errors[:10]:
+            console.print(f"  [red]- {bad_path}: {msg}[/red]")
+        raise typer.Exit(code=1)
 
 
 @app.command("dashboard")

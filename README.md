@@ -253,6 +253,7 @@ apex-clipper export-mp4 --min-score 8.0 --aspect 9:16 --bgm "D:/Music/phonk.mp3"
 | `apex-clipper eval-coarse <json>` | 对照 `cloud` 与 `hybrid` 粗扫覆盖率、召回与流量 | `--run-fine`、`-o` |
 | `apex-clipper stats` / `list` | 查看库概览、Token 费用、上传流量与多维检索 | `--min-score`、`--weapon`、`--legend`、`--wipe`、`--movement` |
 | `apex-clipper archive` | 无损分类归档短片到 `output/library/` | `--min-score`、`--accurate`、`--overwrite` |
+| `apex-clipper clean` | 清理 `data/cache/` 代理切片、工作流清单、回放缓存与残留临时文件 | `--dry-run`、`--keep-pending`、`--coarse`、`--fine`、`--runs`、`--eval`、`--temp` |
 | `apex-clipper export-jy` / `export-mp4` | 导出剪映草稿或显卡硬编 MP4 | `--cut-list <id>`、`--ids`、`--bgm`、`--aspect 16:9\|9:16`、`--overwrite`、`--flash` |
 | `apex-clipper prepare-coarse` / `prepare-fine` / `import-highlights` | 模式 B 零 API 桥接清单与结果导入 | `--archive`、`--force` |
 
@@ -335,6 +336,7 @@ apex-clipper/
 │   ├── beat_sync.py              # BGM BPM/鼓点/Drop 检测与 peak_moment 自动卡点
 │   ├── export_ffmpeg.py          # 分类无损归档 + FFmpeg 16:9 / 9:16 自动混剪引擎
 │   ├── export_jianying.py        # pyJianYingDraft 原生剪映草稿导出引擎
+│   ├── cleaner.py                # 中间产物缓存（代理/清单/回放/临时文件）安全清理
 │   └── cli.py                    # Typer + Rich 统一命令行入口
 ├── tests/
 │   ├── conftest.py               # 共享 pytest fixtures、mock API、合成媒体与 JS 辅助
@@ -387,7 +389,7 @@ Google AI Studio 的 Prepay 钱包余额为 `$0` 时会拦截请求（即使你�
 <details>
 <summary><b>2. 原视频 6~10 GB 太大，会被修改或占双倍硬盘空间吗？</b></summary>
 
-* 原视频**绝不会被修改**；顶部黄字时间码仅烧录在 `data/cache/` 下的临时低清代理片中（几十 MB，扫完可随时清空 `data/cache/`）。
+* 原视频**绝不会被修改**；顶部黄字时间码仅烧录在 `data/cache/` 下的临时低清代理片中（扫完可执行 `apex-clipper clean` 一键清理释放空间，建议先加 `--dry-run` 预览）。
 * **导出剪映草稿**时直接按时间戳引用你的高清原片，几乎不占额外空间且 0 画质损失。
 * 运行 `archive` 时默认用 `FFmpeg -c copy` 仅切出十几秒高光短片，体积很小。
 </details>
