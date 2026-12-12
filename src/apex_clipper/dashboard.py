@@ -117,7 +117,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <header>
   <div>
     <h1>APEX <span>CLIPPER</span> · 高光素材库</h1>
-    <div style="font-size:12px;color:var(--muted);margin-top:4px;">勾选片段可直接复制 FFmpeg 混剪或剪映草稿导出命令</div>
+    <div style="font-size:12px;color:var(--muted);margin-top:4px;">离线只读快照 · 勾选片段可复制导出命令；如需在网页中直接一键导出并实时查看进度，请运行 <code>apex-clipper review</code></div>
   </div>
   <div class="stats" id="stats"></div>
 </header>

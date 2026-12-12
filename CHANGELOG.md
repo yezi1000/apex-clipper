@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **审片台直接触发导出与实时进度（Roadmap #2）**：
+  - 新增 `export_jobs.py` 统一 CLI 与审片台导出编排，提供单工 FIFO 后台任务队列（`ExportJobManager`）与持久化 `data/bgm/` 托管音乐存储（清理 `data/cache/` 不影响剪映草稿音频引用）。
+  - 为 `export_ffmpeg.py`（`-progress pipe:1` 实时渲染进度解析 + 安全终止 FFmpeg 子进程与暂存清理）与 `export_jianying.py` 增加结构化进度回调与取消检查点。
+  - 审片台服务端（`review_server.py`）新增 `/api/exports*`、`/api/bgm-upload`、`/api/bgm-analyze`、`/api/exports/<id>/media`（Range 流式预览）与 `/api/exports/<id>/reveal`（定位输出目录），保持严格的 `Host`/`Origin` 与受控输出目录安全边界。
+  - 审片台前端（`review.html` / `review.js`）升级为直接导出参数面板与实时进度任务卡片（支持取消、重试、页内播放成品 MP4 与等效 CLI 命令实时联动）；静态看板（`dashboard.py`）保持纯离线定位并补充引导提示。
 - **分块续跑与上传复用**：拆分代理上传、推理与结构化解析，自动复用有效远端 Files API URI；新增 `coarse_chunks` 与 `scan_uploads` 表记录每局上传字节数、重复上传与复用块数。
 - **事件发现与 HUD 归属解耦**：移除 `FineScanResult` 原地破坏性修改，新增 `attribution.py`（`hud_rule_v2`）独立产出规则判定与 `window_events` 明细；画面反馈与 HUD 计数冲突时保留前后帧定位并转入人工待确认队列。
 - **试验性混合粗扫与 A/B 对照评测**：新增 `hybrid_coarse.py`（本地音频 + 原生 HUD ROI + 低清动态并集，`scan --coarse-strategy hybrid`）及 `eval-coarse` 对照评测命令（默认仍保持 `cloud`）。
