@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import shutil
 import webbrowser
-from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -20,13 +19,13 @@ from .bad_cases import (
     replay_bad_cases_rules,
     replay_bad_cases_windows,
 )
-from .beat_sync import analyze_bgm, plan_timeline
+from .beat_sync import analyze_bgm
 from .bridge import import_fine_results, prepare_coarse_batch, prepare_fine_batch
 from .config import AppConfig, SCAN_PRESETS, apply_preset, load_config
 from .dashboard import generate_dashboard
 from .database import HighlightDatabase
-from .export_ffmpeg import archive_highlights, export_montage_mp4
-from .export_jianying import export_jianying_draft
+from .export_ffmpeg import archive_highlights
+from .export_jobs import execute_export
 from .ffmpeg_utils import discover_videos, probe_video, compute_fast_file_hash
 from .hybrid_coarse import benchmark_local_hybrid_against_db
 from .review import ReviewLibrary
@@ -551,7 +550,13 @@ def cmd_review(sources: Optional[list[Path]] = typer.Argument(None, help="可选
         meta = probe_video(source)
         db.upsert_video(file_path=source, file_hash=compute_fast_file_hash(source),
                         duration_sec=meta.duration_sec,width=meta.width,height=meta.height,fps=meta.fps)
-    serve(ReviewLibrary(db, cfg.library.min_score_to_keep), port, open_browser, config)
+    serve(
+        ReviewLibrary(db, cfg.library.min_score_to_keep),
+        port,
+        open_browser,
+        config,
+        app_config=cfg,
+    )
 
 
 @app.command("export-mp4")
@@ -592,36 +597,20 @@ def cmd_export_mp4(
         console.print("[yellow]没有匹配的高光片段可导出。[/yellow]")
         raise typer.Exit(code=1)
 
-    beat_grid = None
-    if bgm:
-        console.print(f"正在分析 BGM 节拍: [cyan]{bgm.name}[/cyan] ...")
-        beat_grid = analyze_bgm(bgm)
-        console.print(
-            f"  -> BPM={beat_grid.bpm} | 鼓点={len(beat_grid.beats)} | 预计 Drop={beat_grid.drop_time_sec:.2f}s ({beat_grid.engine})"
-        )
-
-    planned, bgm_start = plan_timeline(
+    rendered, _ = execute_export(
         records,
-        beat_grid=beat_grid,
-        align_drop=align_drop,
+        cfg,
+        target="mp4",
         preserve_order=bool(explicit_ids) or cut_list is not None,
         lock_bounds=cut_list is not None,
-    )
-
-    out_path = output or (
-        cfg.resolve_path(cfg.export.ffmpeg_output_dir)
-        / f"apex_montage_{aspect.replace(':', 'x')}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4"
-    )
-    rendered = export_montage_mp4(
-        planned,
-        out_path,
-        cfg,
         bgm_path=bgm,
-        bgm_start_sec=bgm_start,
+        align_drop=align_drop,
         aspect=aspect,
         fps=fps,
         add_captions=captions,
         flash_on_peak=flash,
+        output_path=output,
+        allow_replace=True,
         progress_cb=lambda m: console.print(m),
     )
     console.print(f"\n[bold green]MP4 集锦已导出：[/bold green]{rendered}")
@@ -666,33 +655,20 @@ def cmd_export_jy(
         console.print("[yellow]没有匹配的高光片段可导出。[/yellow]")
         raise typer.Exit(code=1)
 
-    beat_grid = None
-    if bgm:
-        console.print(f"正在分析 BGM 节拍: [cyan]{bgm.name}[/cyan] ...")
-        beat_grid = analyze_bgm(bgm)
-        console.print(
-            f"  -> BPM={beat_grid.bpm} | 鼓点={len(beat_grid.beats)} | 预计 Drop={beat_grid.drop_time_sec:.2f}s ({beat_grid.engine})"
-        )
-
-    planned, bgm_start = plan_timeline(
+    draft_dir, _ = execute_export(
         records,
-        beat_grid=beat_grid,
-        align_drop=align_drop,
+        cfg,
+        target="jy",
         preserve_order=bool(explicit_ids) or cut_list is not None,
         lock_bounds=cut_list is not None,
-    )
-
-    draft_dir = export_jianying_draft(
-        planned,
-        cfg,
-        draft_name=name,
-        allow_replace=overwrite,
-        draft_root=draft_root,
         bgm_path=bgm,
-        bgm_start_sec=bgm_start,
+        align_drop=align_drop,
         aspect=aspect,
         fps=fps,
         add_captions=captions,
+        draft_name=name,
+        draft_root=draft_root,
+        allow_replace=overwrite,
         progress_cb=lambda m: console.print(m),
     )
     console.print(f"\n[bold green]剪映草稿已生成：[/bold green]{draft_dir}")

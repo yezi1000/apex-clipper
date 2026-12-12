@@ -17,10 +17,45 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from .beat_sync import analyze_bgm
+from .config import AppConfig, load_config
+from .export_jobs import (
+    MAX_BGM_UPLOAD_BYTES,
+    ExportJobManager,
+    list_managed_bgm,
+    resolve_bgm_path,
+    reveal_path_in_os,
+    save_uploaded_bgm,
+)
 from .ffmpeg_utils import compute_fast_file_hash
 
 
-def make_server(library, port=0, config=None):
+class _ReviewHTTPServer(ThreadingHTTPServer):
+    def __init__(self, server_address, handler_cls, export_manager: ExportJobManager):
+        self.export_manager = export_manager
+        super().__init__(server_address, handler_cls)
+
+    def server_close(self):
+        try:
+            self.export_manager.shutdown()
+        finally:
+            super().server_close()
+
+
+def _resolve_server_config(library, config, app_config):
+    if app_config is not None:
+        return app_config
+    if config is not None:
+        return load_config(config)
+    db_path = getattr(getattr(library, "db", None), "db_path", None)
+    base_dir = Path(db_path).resolve().parent if db_path else Path.cwd()
+    return AppConfig(base_dir=base_dir)
+
+
+def make_server(library, port=0, config=None, *, app_config=None, export_manager=None):
+    resolved_cfg = _resolve_server_config(library, config, app_config)
+    manager = export_manager or ExportJobManager(resolved_cfg)
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -50,12 +85,92 @@ def make_server(library, port=0, config=None):
         def do_POST(self):
             if not self.authorized(True):
                 return
+            url = urlsplit(self.path)
+            qs = parse_qs(url.query)
             try:
+                if url.path == "/api/bgm-upload":
+                    size = int(self.headers.get("Content-Length", 0))
+                    if size <= 0:
+                        self.reply(400, {"error": "上传的 BGM 文件为空"})
+                        return
+                    if size > MAX_BGM_UPLOAD_BYTES:
+                        self.reply(
+                            413,
+                            {"error": f"BGM 文件超过大小限制（最大 {MAX_BGM_UPLOAD_BYTES // (1024 * 1024)} MB）"},
+                        )
+                        return
+                    filename = (qs.get("filename") or [""])[0] or self.headers.get("X-Filename", "")
+                    raw_bytes = self.rfile.read(size)
+                    saved = save_uploaded_bgm(resolved_cfg, filename, raw_bytes)
+                    self.reply(
+                        200,
+                        {"bgm": saved, "managed_bgm": list_managed_bgm(resolved_cfg)},
+                    )
+                    return
+
+                if match := re.fullmatch(r"/api/exports/([A-Za-z0-9_-]+)/cancel", url.path):
+                    size = int(self.headers.get("Content-Length", 0))
+                    if size > 65536:
+                        raise ValueError("无效请求")
+                    if size > 0:
+                        self.rfile.read(size)
+                    try:
+                        job = manager.cancel(match[1])
+                    except KeyError:
+                        self.reply(404, {"error": "导出任务不存在"})
+                        return
+                    self.reply(200, {"job": job})
+                    return
+
+                if match := re.fullmatch(r"/api/exports/([A-Za-z0-9_-]+)/reveal", url.path):
+                    size = int(self.headers.get("Content-Length", 0))
+                    if size > 65536:
+                        raise ValueError("无效请求")
+                    if size > 0:
+                        self.rfile.read(size)
+                    try:
+                        out_path = manager.get_job_output_path(match[1])
+                    except KeyError:
+                        self.reply(404, {"error": "导出任务不存在"})
+                        return
+                    reveal_path_in_os(out_path)
+                    self.reply(200, {"ok": True, "path": str(out_path)})
+                    return
+
                 size = int(self.headers.get("Content-Length", 0))
-                if not 0 < size <= 65536 or not self.path.startswith("/api/"):
+                if not 0 < size <= 65536 or not url.path.startswith("/api/"):
                     raise ValueError("无效请求")
                 data = json.loads(self.rfile.read(size))
-                op = self.path[5:]
+                op = url.path[5:]
+                if op == "exports":
+                    job = manager.submit_cut_list_export(library, data)
+                    self.reply(202, {"job": job})
+                    return
+                if op == "bgm-analyze":
+                    if not isinstance(data, dict):
+                        raise ValueError("无效请求")
+                    bgm_file = resolve_bgm_path(
+                        resolved_cfg,
+                        bgm_id=str(data.get("bgm_id") or ""),
+                        bgm_path=str(data.get("bgm_path") or ""),
+                        verify_audio=True,
+                    )
+                    if bgm_file is None:
+                        raise ValueError("请先选择或填写 BGM 文件")
+                    grid = analyze_bgm(bgm_file)
+                    self.reply(
+                        200,
+                        {
+                            "bgm_name": bgm_file.name,
+                            "bpm": grid.bpm,
+                            "duration_sec": grid.duration_sec,
+                            "drop_time_sec": grid.drop_time_sec,
+                            "beat_count": len(grid.beats),
+                            "strong_beat_count": len(grid.strong_beats),
+                            "engine": grid.engine,
+                        },
+                    )
+                    return
                 if op == "annotate":
                     ann = library.annotate(data)
                     self.reply(200, {"value": ann["id"], "annotation": ann})
@@ -82,7 +197,20 @@ def make_server(library, port=0, config=None):
                     return
                 result = library.change_detail(op, data)
                 self.reply(200, result)
-            except (KeyError, TypeError, ValueError, OverflowError, sqlite3.IntegrityError) as exc:
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                return
+            except FileExistsError as exc:
+                self.reply(409, {"error": str(exc)})
+            except (
+                KeyError,
+                TypeError,
+                ValueError,
+                OverflowError,
+                FileNotFoundError,
+                sqlite3.IntegrityError,
+                RuntimeError,
+                OSError,
+            ) as exc:
                 self.reply(400, {"error": str(exc)})
             except sqlite3.OperationalError as exc:
                 self.reply(503, {"error": f"数据库正忙，请稍后重试 ({exc})"})
@@ -122,10 +250,29 @@ def make_server(library, port=0, config=None):
                         dict(
                             library.bootstrap(),
                             config=str(config.resolve()) if config else None,
+                            export_defaults=manager.defaults_payload(),
                         ),
                     )
                 except sqlite3.OperationalError as exc:
                     self.reply(503, {"error": f"数据库正忙，请稍后重试 ({exc})"})
+            elif url.path == "/api/exports":
+                self.reply(200, {"jobs": manager.list_jobs()})
+            elif match := re.fullmatch(r"/api/exports/([A-Za-z0-9_-]+)/media", url.path):
+                try:
+                    out_path = manager.get_job_output_path(match[1], require_target="mp4")
+                    self.stream(out_path)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    return
+                except KeyError:
+                    self.reply(404, {"error": "导出任务不存在"})
+                except (ValueError, FileNotFoundError, OSError) as exc:
+                    self.reply(400, {"error": str(exc)})
+            elif match := re.fullmatch(r"/api/exports/([A-Za-z0-9_-]+)", url.path):
+                job = manager.get_job(match[1])
+                if job is None:
+                    self.reply(404, {"error": "导出任务不存在"})
+                else:
+                    self.reply(200, {"job": job})
             elif url.path == "/api/assets":
                 try:
                     payload = library.query_assets(
@@ -296,11 +443,11 @@ def make_server(library, port=0, config=None):
                     self.wfile.write(chunk)
                     remaining -= len(chunk)
 
-    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    return _ReviewHTTPServer(("127.0.0.1", port), Handler, manager)
 
 
-def serve(library, port, open_browser, config=None):
-    with make_server(library, port, config) as server:
+def serve(library, port, open_browser, config=None, *, app_config=None):
+    with make_server(library, port, config, app_config=app_config) as server:
         url = f"http://127.0.0.1:{server.server_port}/"
         print(url, flush=True)
         if open_browser:
