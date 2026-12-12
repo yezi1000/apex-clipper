@@ -64,6 +64,8 @@ Both modes write into the exact same SQLite database (`data/highlights.db`), cat
   `apex-clipper export-jy --min-score 7.5 --bgm "<bgm_path>" --name "Apex高燃集锦"` (or `--cut-list <id>`)
 - Export FFmpeg MP4 (NVENC/AMF/QSV accelerated, 16:9 or 9:16):
   `apex-clipper export-mp4 --min-score 7.5 --bgm "<bgm_path>" --aspect 16:9 --flash` (or `--cut-list <id>`)
+- Clean intermediate proxy/workflow/replay/temp caches without touching `highlights.db` or `output/library/`:
+  `apex-clipper clean --dry-run` then `apex-clipper clean` (add `--keep-pending` to preserve unfinished scans)
 
 ## Step 4: Bad-Case Annotation, Targeted Replay & Coarse A/B Evaluation
 

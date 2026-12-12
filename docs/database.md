@@ -81,4 +81,4 @@ DDL 与列级/资产迁移逻辑集中定义于 [src/apex_clipper/schema.py](../
   python -c "import sqlite3; c=sqlite3.connect('data/highlights.db'); print(c.execute(\"SELECT value FROM schema_meta WHERE key='review_assets_v2_failed_videos'\").fetchone())"
   ```
   定位损坏录像后，使用 `apex-clipper scan "<原片路径>" --force` 重新精析该录像，或清理异常的 `review_windows` 行；下次打开库时系统会自动重跑失败列表并将状态收敛为 `'1'`。
-- **清理临时缓存（不影响数据库）**：`data/cache/` 下仅存放带时间码的临时代理视频与兼容预览短片，扫描完成后可随时删除释放磁盘空间。
+- **清理临时缓存（不影响数据库）**：`data/cache/` 下仅存放带时间码的临时代理视频、工作流运行清单与回放评测缓存，扫描完成后可执行 `apex-clipper clean`（或加 `--keep-pending` 保留未完成扫描录像的缓存、`--dry-run` 预览）安全删除释放磁盘空间。

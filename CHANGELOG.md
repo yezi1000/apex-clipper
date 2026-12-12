@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **试验性混合粗扫与 A/B 对照评测**：新增 `hybrid_coarse.py`（本地音频 + 原生 HUD ROI + 低清动态并集，`scan --coarse-strategy hybrid`）及 `eval-coarse` 对照评测命令（默认仍保持 `cloud`）。
 - **索引化本地审片台与播放器内标注**：新增 `review_assets` / `asset_weapons` / `review_annotations` / `annotation_revisions` 表，支持 SQLite 服务端分页筛选、单条增量更新、跨局剪辑单编排与任意时间点 bad case 标注（含版本历史与撤销恢复）。
 - **Bad Case 导出与定向回放**：新增 `export-cases` 与 `replay-cases`（`--mode rules|api|bridge`），支持零费用规则快回放、受影响区间重跑及零 API 桥接清单导出，并区分 `fixed` / `regressed` / `manual_review` / `uncertain_remaining`。
+- **中间产物安全清理（`apex-clipper clean`）**：新增 `cleaner.py` 与 `apex-clipper clean` 子命令，支持按类别（`--coarse`、`--fine`、`--runs`、`--eval`/`--replay`、`--temp`）或全量清理 `data/cache/` 代理视频、工作流运行清单、回放评测缓存及中断残留的 `.*.tmp_*` 临时文件，并提供 `--dry-run` 预览与 `--keep-pending`（跳过未完成扫描录像缓存）保护，不影响高光数据库、分类归档短片与成品导出。
 - **工程与文档补全（Issue #2）**：
   - 抽取 `schema.py`（统一 DDL 与列/资产迁移）与 `intervals.py`（消除 `scanner` ↔ `hybrid_coarse` 循环依赖）。
   - 拆出审片台前端脚本 `review.js`（由 `review_server.py` 提供 `/review.js` 路由并纳入 `node --check` 校验）。
